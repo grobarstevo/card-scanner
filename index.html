@@ -3,7 +3,7 @@
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Card Scanner</title>
 <meta name="robots" content="noindex"><meta name="theme-color" content="#1d2b53">
-<link rel="manifest" href="manifest.webmanifest"><link rel="icon" href="icon-192.png"><link rel="apple-touch-icon" href="icon-192.png">
+<link rel="manifest" href="manifest.webmanifest"><link rel="icon" href="comet-192.png"><link rel="apple-touch-icon" href="comet-192.png">
 <style>
 :root{color-scheme:light}*{box-sizing:border-box}[hidden]{display:none!important}
 body{margin:0;min-height:100dvh;display:grid;place-items:center;background:#ffd23f;color:#1d2b53;font:17px/1.5 system-ui,sans-serif}
@@ -15,11 +15,11 @@ button,a.b{background:#1d2b53;color:#fff;font-weight:700;cursor:pointer;text-ali
 button.p{background:none;color:#1d2b53;text-decoration:underline;font-weight:500}
 :focus-visible{outline:3px solid #e5383b;outline-offset:3px}#err{color:#a3161a;font-weight:700;min-height:1.5em;margin:8px 0 0}
 </style></head><body><main>
-<img src="icon-192.png" alt=""><h1>Card Scanner</h1>
+<img src="comet-192.png" alt=""><h1>Card Scanner</h1>
 <form id="set" hidden><p>Paste your scanner link once. It is saved only on this device.</p>
 <input id="url" type="url" inputmode="url" autocomplete="off" aria-label="Scanner link" placeholder="https://script.google.com/macros/s/.../exec" required>
 <button>Save link</button><p id="err" role="alert"></p></form>
-<div id="go" hidden><a class="b" id="open">Open scanner</a><button id="install" hidden>Install app</button><button class="p" id="change">Change the link</button></div>
+<div id="go" hidden><a class="b" id="open">Open scanner</a><button id="install" hidden>Install app</button><p id="how" style="margin:16px 0 0"></p><button class="p" id="change">Change the link</button></div>
 </main><script>
 const $=i=>document.getElementById(i),OK=/^https:\/\/script\.google\.com\/(?:a\/(?:macros\/)?[^\/?#]+\/)?macros\/(?:u\/\d+\/)?s\/[\w-]{20,}\/exec$/;
 let store;try{store=localStorage}catch(e){store={getItem:()=>null,setItem(){}}}
@@ -27,9 +27,11 @@ const read=()=>{const u=store.getItem('scanner')||'';return OK.test(u)?u:''};
 function show(edit){const u=read();$('set').hidden=!!u&&!edit;$('go').hidden=!u||!!edit;if(u)$('open').href=u;if(edit)$('url').value=u}
 $('set').onsubmit=e=>{e.preventDefault();const u=$('url').value.trim().split(/[?#]/)[0];if(!OK.test(u)){$('err').textContent='That is not the scanner link. It starts with https://script.google.com and ends in /exec.';return}$('err').textContent='';store.setItem('scanner',u);show()};
 $('change').onclick=()=>show(true);
-let ask;addEventListener('beforeinstallprompt',e=>{e.preventDefault();ask=e;$('install').hidden=false});
+let ask;addEventListener('beforeinstallprompt',e=>{e.preventDefault();ask=e;$('install').hidden=false;$('how').textContent=''});
 $('install').onclick=async()=>{if(!ask)return;ask.prompt();await ask.userChoice;ask=null;$('install').hidden=true};
-addEventListener('appinstalled',()=>$('install').hidden=true);
+addEventListener('appinstalled',()=>{$('install').hidden=true;$('how').textContent='Installed. Open Card Scanner from your phone or computer like any other app.'});
+const inst=matchMedia('(display-mode: standalone)').matches||navigator.standalone,ios=/iPhone|iPad/.test(navigator.userAgent),andr=/Android/.test(navigator.userAgent);
+setTimeout(()=>{if(inst||ask||$('how').textContent)return;$('how').textContent=ios?'To install on iPhone: open this page in Safari, tap Share, then Add to Home Screen.':andr?'No Install button? Open this page in the Chrome app itself, tap the three dots, then Add to Home screen, then Install.':'No Install button? Open this page in Chrome or Edge and click the install icon at the right end of the address bar.'},4000);
 show();
 // Opened from the installed icon: go straight to the scanner, once per launch, so Back still works
 let seen=false;try{seen=sessionStorage.getItem('went');sessionStorage.setItem('went','1')}catch(e){seen=true}
