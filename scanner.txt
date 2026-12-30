@@ -1,0 +1,2041 @@
+/*******************************************************************
+ * CARD SCANNER  -  scan Pokemon cards into this Google Sheet
+ *
+ * SETUP (once, on a computer)
+ *  1. In a new, blank Google Sheet: Extensions > Apps Script. Delete what is
+ *     there, paste this whole file, press Save.
+ *  2. Deploy > New deployment > gear icon > Web app.
+ *     Execute as: Me.   Who has access: Only myself.   Deploy.
+ *     Approve the permissions Google asks for.
+ *  3. Open the Web app link on your phone and add it to the Home Screen.
+ *  4. In the app, enter your email to get the free price key.
+ *  5. Back here, pick turnOnWeekly in the function list and press Run,
+ *     so prices sync every Sunday morning and increases are emailed to you.
+ *
+ * Prices: PokeInvest (completed sales), PokemonPriceTracker (second
+ * PSA 9 check), TCGdex (TCGplayer ungraded prices and pictures).
+ *******************************************************************/
+
+var API = 'https://www.pokeinvest.io', PPT = 'https://www.pokemonpricetracker.com', DEX = 'https://api.tcgdex.net/v2/en';
+var INV = 'Inventory', HIST = 'Price history', SUM = 'Summary', CHG = 'Price changes';
+var CHGHEAD = ['Found on', 'Card', 'Set', 'Price', 'Old price', 'New price', 'Change', 'Change %', 'PSA 9 sold on', 'Card ID'];
+var VAL = 'Value history', VALHEAD = ['Date', 'Cards', 'Ungraded value', 'PSA 9 value'];
+var SETS = 'Set prices';
+var SETHEAD = ['Set key', 'Set', 'Card ID', 'No.', 'Data', 'Loaded on'];
+var WEEKLY_FROM = 20;   // cards worth this much as a PSA 9 are checked weekly, the rest monthly
+var MONTHLY = 500;      // lookups a month on the free key
+var SMALLEST = 0.5;     // changes under 50 cents are not reported
+var HEAD = ['Scanned', 'Card', 'Printing', 'Set', 'No.', 'Condition', 'Status',
+  'PSA 9 last sold', 'PSA 9 sold on', 'PSA 9 typical',
+  'Ungraded price', 'Ungraded last sold', 'Ungraded sold on', 'PSA 10 last sold',
+  'Grading fee', 'Gain at PSA 9', 'Verdict', 'Priced on', 'Notes',
+  'Price page', 'Picture', 'Card ID', 'Row ID',
+  'TCG ID', 'Raw checked on', 'TCGplayer price', 'PSA 9 checked on', 'PSA 9 second price',
+  'Pile', 'PSA sent on', 'PSA cost', 'PSA grade', 'Graded value'];
+var HISTHEAD = ['Date', 'Card', 'Set', 'PSA 9 last sold', 'Ungraded price', 'Card ID', 'PSA 9 sold on'];
+var COL = {};
+HEAD.forEach(function (h, i) { COL[h] = i + 1; });
+var CONDITIONS = ['Near Mint', 'Lightly Played', 'Moderately Played', 'Heavily Played'];
+var STATUSES = ['In collection', 'To grade', 'At PSA', 'Graded', 'Sold', 'Given away'];
+var GONE = ['Sold', 'Given away'];
+function gone_(status) { return GONE.indexOf(status) >= 0; }
+var COND_KEY = {
+  'Near Mint': 'near_mint', 'Lightly Played': 'lightly_played',
+  'Moderately Played': 'moderately_played', 'Heavily Played': 'heavily_played'
+};
+
+/* ---------- updates ----------
+ * The newest code is kept at HOME. When the app opens it looks there, at most
+ * every 10 minutes, and runs the newer version if there is one. The last good
+ * copy is saved here, so the app still opens if HOME cannot be reached.
+ * To stop updates, set HOME to ''. */
+var VERSION = 13;
+var HOME = 'https://grobarstevo.github.io/card-scanner/scanner.txt';
+function version_(code) { var m = String(code).match(/^var VERSION = (\d+);/m); return m ? Number(m[1]) : 0; }
+function whole_(code) {
+  if (!version_(code) || code.indexOf(' * CARD SCANNER ') < 0 || !/\/\* end of card scanner \*\/\s*$/.test(code)) return false;
+  try { new Function(code); return true; } catch (e) { return false; }
+}
+function pack_(t) { return Utilities.base64Encode(Utilities.gzip(Utilities.newBlob(t, 'text/plain', 'c.txt')).getBytes()); }
+function unpack_(b) { return Utilities.ungzip(Utilities.newBlob(Utilities.base64Decode(b), 'application/x-gzip', 'c.gz')).getDataAsString(); }
+function keep_(b) {
+  var pr = PropertiesService.getScriptProperties(), n = 0;
+  pr.setProperty('CODE_N', '0');
+  for (var i = 0; i < b.length; i += 8000) pr.setProperty('CODE_' + n++, b.slice(i, i + 8000));
+  pr.setProperty('CODE_N', String(n));
+}
+function kept_() {
+  var pr = PropertiesService.getScriptProperties(), n = Number(pr.getProperty('CODE_N') || 0), b = '';
+  for (var i = 0; i < n; i++) b += pr.getProperty('CODE_' + i) || '';
+  return b;
+}
+function latest_() {
+  var r = UrlFetchApp.fetch(HOME, { muteHttpExceptions: true });
+  if (r.getResponseCode() !== 200) return '';
+  var t = r.getContentText();
+  return whole_(t) ? t : '';
+}
+/* True when a newer version has just taken over, so the caller hands on to it. */
+function fresh_() {
+  if (globalThis.FRESH_ || !HOME) return false;
+  globalThis.FRESH_ = true;
+  try {
+    var cache = CacheService.getScriptCache(), b = cache.get('CODE'), code = '';
+    if (b === null) {
+      var t = '';
+      try { t = latest_(); } catch (e) { }
+      if (t) { b = version_(t) > VERSION ? pack_(t) : ''; if (b !== kept_()) keep_(b); }
+      else b = kept_();
+      cache.put('CODE', b || 'none', 600);
+    }
+    if (!b || b === 'none') return false;
+    code = unpack_(b);
+    var want = version_(code);
+    if (want <= VERSION || !whole_(code)) return false;
+    (0, eval)(code);
+    return VERSION === want;
+  } catch (e) { return false; }
+}
+/* Everything the phone page asks for comes through here. */
+function api(fn, args) {
+  fresh_();
+  if (!/^[a-z][a-zA-Z]*$/.test(fn) || fn === 'api' || fn === 'eval' || typeof globalThis[fn] !== 'function') throw new Error('Close the app and open it again.');
+  return globalThis[fn].apply(null, args || []);
+}
+function checkUpdate() {
+  var t = latest_();
+  if (!t) throw new Error('Could not reach the update page. Try again later.');
+  CacheService.getScriptCache().remove('CODE');
+  return { now: VERSION, latest: version_(t) };
+}
+
+function onOpen() {
+  SpreadsheetApp.getUi().createMenu('Card Scanner')
+    .addItem('Set up the tabs', 'setup')
+    .addItem('Sync prices now', 'syncFromMenu')
+    .addItem('Turn on the weekly sync', 'turnOnWeekly')
+    .addItem('Restore a backup', 'restoreBackup')
+    .addToUi();
+}
+
+function doGet() {
+  if (fresh_()) return globalThis.doGet();
+  setup();
+  return HtmlService.createHtmlOutput(PAGE)
+    .setTitle('Card Scanner')
+    .addMetaTag('viewport', 'width=device-width, initial-scale=1');
+}
+
+/* ---------- sheet ---------- */
+
+function setup() {
+  if (fresh_()) return globalThis.setup();
+  var ss = SpreadsheetApp.getActive();
+  if (!ss.getSheetByName(INV)) {
+    ss.setSpreadsheetTimeZone(Session.getScriptTimeZone());
+    buildInventory_(ss);
+  }
+  if (!ss.getSheetByName(SUM)) buildSummary_(ss);
+  if (!ss.getSheetByName(HIST)) {
+    var h = ss.insertSheet(HIST);
+    h.getRange(1, 1, 1, 7).setValues([HISTHEAD])
+      .setFontWeight('bold').setBackground('#1d2b53').setFontColor('#ffffff');
+    h.getRange('A2:A').setNumberFormat('mmm d, yyyy');
+    h.getRange('D2:E').setNumberFormat('$#,##0.00');
+    h.setFrozenRows(1);
+    h.setColumnWidth(2, 220); h.setColumnWidth(3, 200);
+  }
+  if (!ss.getSheetByName(SETS)) {
+    var t = ss.insertSheet(SETS);
+    t.getRange('D2:D').setNumberFormat('@');
+    t.getRange(1, 1, 1, SETHEAD.length).setValues([SETHEAD]).setFontWeight('bold');
+    t.setFrozenRows(1);
+    t.hideSheet();
+  }
+  if (!ss.getSheetByName(CHG)) {
+    var c = ss.insertSheet(CHG);
+    c.getRange(1, 1, 1, CHGHEAD.length).setValues([CHGHEAD]).setFontWeight('bold').setBackground('#1d2b53').setFontColor('#ffffff');
+    c.getRange('A2:A').setNumberFormat('mmm d, yyyy');
+    c.getRange('I2:I').setNumberFormat('mmm d, yyyy');
+    c.getRange('E2:F').setNumberFormat('$#,##0.00');
+    c.getRange('G2:G').setNumberFormat('+$#,##0.00;[Red]-$#,##0.00');
+    c.getRange('H2:H').setNumberFormat('+0%;[Red]-0%');
+    c.setFrozenRows(1);
+    c.setColumnWidth(2, 220); c.setColumnWidth(3, 200);
+  }
+  upgrade_(ss);
+}
+
+/* Brings a sheet made by an earlier version up to date. Runs once; no card is touched. */
+function upgrade_(ss) {
+  var props = PropertiesService.getScriptProperties();
+  var had = props.getProperty('LAYOUT');
+  if (had === '4') return;
+  if (had !== '3') upgrade3_(ss);
+  var s = ss.getSheetByName(INV);
+  if (s.getMaxColumns() < HEAD.length) s.insertColumnsAfter(s.getMaxColumns(), HEAD.length - s.getMaxColumns());
+  s.getRange(1, 1, 1, HEAD.length).setValues([HEAD]).setFontWeight('bold').setWrap(true).setBackground('#1d2b53').setFontColor('#ffffff');
+  s.getRange('AC2:AC').setNumberFormat('@');
+  s.getRange('AD2:AD').setNumberFormat('mmm d, yyyy');
+  s.getRange('AE2:AE').setNumberFormat('$#,##0.00');
+  s.getRange('AF2:AF').setNumberFormat('0.#');
+  s.getRange('AG2:AG').setNumberFormat('$#,##0.00');
+  if (!ss.getSheetByName(VAL)) {
+    var v = ss.insertSheet(VAL);
+    v.getRange(1, 1, 1, 4).setValues([VALHEAD]).setFontWeight('bold').setBackground('#1d2b53').setFontColor('#ffffff');
+    v.getRange('A2:A').setNumberFormat('mmm d, yyyy');
+    v.getRange('C2:D').setNumberFormat('$#,##0.00');
+    v.setFrozenRows(1);
+  }
+  props.setProperty('LAYOUT', '4');
+}
+
+function upgrade3_(ss) {
+  var props = PropertiesService.getScriptProperties();
+  var s = ss.getSheetByName(INV), h = ss.getSheetByName(HIST), z = ss.getSheetByName(SUM), last = s.getLastRow();
+  s.getRange('G2:G').setDataValidation(SpreadsheetApp.newDataValidation().requireValueInList(STATUSES, true).setAllowInvalid(false).build());
+  h.getRange(1, 7).setValue(HISTHEAD[6]);
+  h.getRange('G2:G').setNumberFormat('mmm d, yyyy');
+  z.getRange('B2:B4').setValues(TOTALS.map(function (f) { return [f]; }));
+  if (s.getMaxColumns() < HEAD.length) s.insertColumnsAfter(s.getMaxColumns(), HEAD.length - s.getMaxColumns());
+  s.getRange(1, 1, 1, HEAD.length).setValues([HEAD]).setFontWeight('bold').setWrap(true).setBackground('#1d2b53').setFontColor('#ffffff');
+  s.getRange('X2:X').setNumberFormat('@');
+  ['Y2:Y', 'AA2:AA'].forEach(function (r) { s.getRange(r).setNumberFormat('mmm d, yyyy'); });
+  ['Z2:Z', 'AB2:AB'].forEach(function (r) { s.getRange(r).setNumberFormat('$#,##0.00'); });
+  s.hideColumns(COL['TCG ID'], 1);
+  z.getRange(9, 4, 3, 2).setValues([['Closer look', ''], ['Most it can lose as a PSA 9', 15], ['Least it must gain as a PSA 10', 40]]);
+  z.getRange('D9:E9').setFontWeight('bold').setBackground('#1d2b53').setFontColor('#ffffff');
+  z.getRange('E10:E11').setNumberFormat('$#,##0.00').setBackground('#fff2b3');
+  z.setColumnWidth(4, 230);
+  var v = [];
+  for (var r = 2; r <= last; r++) v.push([formulas_(r).verdict]);
+  if (v.length) s.getRange(2, COL['Verdict'], v.length, 1).setValues(v);
+  props.setProperty('LAYOUT', '3');
+}
+
+function buildInventory_(ss) {
+  var s = ss.insertSheet(INV, 0), n = HEAD.length;
+  if (s.getMaxColumns() < n) s.insertColumnsAfter(s.getMaxColumns(), n - s.getMaxColumns());
+  s.getRange(1, 1, 1, n).setValues([HEAD]).setFontWeight('bold').setWrap(true)
+    .setBackground('#1d2b53').setFontColor('#ffffff');
+  s.setFrozenRows(1); s.setFrozenColumns(2);
+  s.getRange('E2:E').setNumberFormat('@');
+  ['A2:A', 'I2:I', 'M2:M', 'R2:R'].forEach(function (r) { s.getRange(r).setNumberFormat('mmm d, yyyy'); });
+  ['H2:H', 'J2:L', 'N2:P'].forEach(function (r) { s.getRange(r).setNumberFormat('$#,##0.00;[Red]-$#,##0.00'); });
+  s.getRange('H2:H').setFontWeight('bold').setBackground('#fff6d6');
+  function list(values) {
+    return SpreadsheetApp.newDataValidation().requireValueInList(values, true).setAllowInvalid(false).build();
+  }
+  s.getRange('F2:F').setDataValidation(list(CONDITIONS));
+  s.getRange('G2:G').setDataValidation(list(STATUSES));
+  function rule(text, bg, fg) {
+    return SpreadsheetApp.newConditionalFormatRule().whenTextEqualTo(text)
+      .setBackground(bg).setFontColor(fg).setRanges([s.getRange('Q2:Q')]).build();
+  }
+  s.setConditionalFormatRules([rule('Send', '#c9efd2', '#0b5a26'), rule('Check price', '#ffe7a8', '#6b4700')]);
+  var widths = { 'Scanned': 95, 'Card': 190, 'Printing': 110, 'Set': 180, 'No.': 60, 'Notes': 180 };
+  for (var k in widths) s.setColumnWidth(COL[k], widths[k]);
+  s.hideColumns(COL['Card ID'], 3);
+}
+
+var TOTALS = [
+  '=COUNTA(Inventory!W2:W)-COUNTIF(Inventory!G2:G,"Sold")-COUNTIF(Inventory!G2:G,"Given away")',
+  '=SUMIFS(Inventory!K2:K,Inventory!G2:G,"<>Sold",Inventory!G2:G,"<>Given away")',
+  '=SUMIFS(Inventory!H2:H,Inventory!G2:G,"<>Sold",Inventory!G2:G,"<>Given away")'
+];
+function buildSummary_(ss) {
+  var s = ss.insertSheet(SUM);
+  // Column letters below follow HEAD: G status, H PSA 9, K ungraded, O fee, P gain, Q verdict
+  var rows = [
+    ['Collection', ''],
+    ['Cards owned', TOTALS[0]],
+    ['Value ungraded', TOTALS[1]],
+    ['Value if every card were a PSA 9', TOTALS[2]],
+    ['Cards worth sending', '=COUNTIF(Inventory!Q2:Q,"Send")'],
+    ['Fees to grade those', '=SUMIF(Inventory!Q2:Q,"Send",Inventory!O2:O)'],
+    ['Gain from those at PSA 9, after fees', '=SUMIF(Inventory!Q2:Q,"Send",Inventory!P2:P)'],
+    ['', ''],
+    ['Settings (change the yellow cells)', ''],
+    ['Smallest gain worth sending', 20],
+    ['', ''],
+    ['PSA fee by card value', ''],
+    ['Card worth at least', 'Fee per card'],
+    [0, 39.99],
+    [500.01, 59.99],
+    [1000.01, 79.99],
+    [1500.01, 199],
+    [2500.01, 349],
+    [5000.01, 599],
+    ['', ''],
+    ['PSA list prices, December 2026, before shipping. Bulk is $31.99 for Collectors Club members (15-card minimum, cards up to $500).', '']
+  ];
+  s.getRange(1, 1, rows.length, 2).setValues(rows);
+  s.getRange('B3:B4').setNumberFormat('$#,##0.00');
+  s.getRange('B6:B7').setNumberFormat('$#,##0.00');
+  s.getRange('B10').setNumberFormat('$#,##0.00').setBackground('#fff2b3');
+  s.getRange('A14:B19').setNumberFormat('$#,##0.00').setBackground('#fff2b3').setHorizontalAlignment('left');
+  ['A1:B1', 'A9:B9', 'A12:B12'].forEach(function (r) {
+    s.getRange(r).setFontWeight('bold').setBackground('#1d2b53').setFontColor('#ffffff');
+  });
+  s.getRange('A21').setWrap(true).setFontColor('#666666');
+  s.setColumnWidth(1, 290); s.setColumnWidth(2, 130);
+}
+
+function formulas_(r) {
+  var h = 'H' + r, j = 'J' + r, k = 'K' + r, o = 'O' + r, p = 'P' + r, g = 'G' + r, min = 'Summary!$B$10';
+  return {
+    fee: '=IF(' + h + '="","",LOOKUP(' + h + ',Summary!$A$14:$A$19,Summary!$B$14:$B$19))',
+    gain: '=IF(OR(' + h + '="",' + k + '=""),"",' + h + '-' + k + '-' + o + ')',
+    verdict: '=IF(OR(' + g + '="Graded",' + g + '="Sold",' + g + '="Given away",' + g + '="At PSA"),' + g +
+      ',IF(' + h + '="","No PSA 9 sales",IF(' + k + '="","No ungraded price",' +
+      'IF((' + p + '>=' + min + ')<>(' + j + '-' + k + '-' + o + '>=' + min + '),"Check price",' +
+      'IF(' + p + '>=' + min + ',"Send",IF(N' + r + '="","Keep raw",IF(AND(' + p + '>=-Summary!$E$10,N' + r + '-' + k +
+      '-LOOKUP(N' + r + ',Summary!$A$14:$A$19,Summary!$B$14:$B$19)>=Summary!$E$11),"Closer look","Keep raw")))))))'
+  };
+}
+
+/* ---------- price source ---------- */
+
+function key_() { return PropertiesService.getScriptProperties().getProperty('PRICE_KEY') || ''; }
+
+function request_(path, opt) {
+  opt = opt || {};
+  var r = { url: API + path, muteHttpExceptions: true, headers: {} };
+  if (key_()) r.headers['X-API-Key'] = key_();
+  for (var k in opt) r[k] = opt[k];
+  return r;
+}
+
+function read_(res) {
+  var code = res.getResponseCode(), body = {};
+  try { body = JSON.parse(res.getContentText()); } catch (e) { }
+  if (code === 200) return body;
+  if (code === 429 && key_()) PropertiesService.getScriptProperties().setProperty('OUT', Utilities.formatDate(new Date(), 'UTC', 'yyyyMM'));
+  if (code === 429) throw new Error(key_()
+    ? 'Photo scanning and set loading are used up until the 1st. You can still add cards with the search box.'
+    : 'Today\'s lookups without a key are used up. Get the free key under More.');
+  if (code === 401) throw new Error('The price key was not accepted. Enter it again under More.');
+  if (code === 404) throw new Error('No price record found for this card.');
+  if (code === 400) throw new Error('That photo could not be read. Fill the frame with one card and try again.');
+  throw new Error('The price service is not answering (' + code + '). Try again in a minute.');
+}
+
+function call_(path, opt) {
+  var r = request_(path, opt), url = r.url;
+  delete r.url;
+  var out = read_(UrlFetchApp.fetch(url, r));
+  if (path.indexOf('/api/search') !== 0) count_(1);
+  return out;
+}
+
+function count_(n) {
+  /* An album page reads two pockets at once, so take turns updating the count. */
+  var lock = LockService.getUserLock(), mine = lock.tryLock(5000);
+  try {
+    var p = PropertiesService.getScriptProperties();
+    var k = 'CALLS_' + Utilities.formatDate(new Date(), 'UTC', 'yyyyMM');
+    p.setProperty(k, String(Number(p.getProperty(k) || 0) + n));
+  } finally { if (mine) lock.releaseLock(); }
+}
+
+function used_() {
+  var k = 'CALLS_' + Utilities.formatDate(new Date(), 'UTC', 'yyyyMM');
+  return Number(PropertiesService.getScriptProperties().getProperty(k) || 0);
+}
+
+/* "Pikachu [1st Edition] #58" -> card, printing, number */
+function split_(name) {
+  name = String(name || '');
+  var num = name.match(/#(\S+)\s*$/), pr = name.match(/\[([^\]]+)\]/);
+  return {
+    card: name.replace(/#\S+\s*$/, '').replace(/\[[^\]]*\]/g, '').replace(/\s+/g, ' ').trim(),
+    printing: pr ? pr[1] : 'Regular',
+    number: num ? num[1] : ''
+  };
+}
+
+function lite_(c) {
+  var s = split_(c.name);
+  return {
+    id: c.id, card: s.card, printing: s.printing, number: c.number || s.number,
+    set: c.set || '', image: c.image || '', raw: c.ungraded_usd == null ? null : c.ungraded_usd,
+    page: c.page_url || ''
+  };
+}
+
+function shape_(d) {
+  function grade(g) {
+    var hit = (d.graded || []).filter(function (x) { return x.grader === 'PSA' && String(x.grade) === g; })[0];
+    if (!hit) return null;
+    var n = hit.newest_sale || {};
+    return {
+      last: n.usd == null ? hit.median_usd : n.usd, date: n.date || '',
+      typical: hit.median_usd, sales: hit.sales, days: hit.window_days
+    };
+  }
+  var s = split_(d.name), u = d.ungraded, by = {};
+  if (u) {
+    CONDITIONS.forEach(function (c) {
+      var x = (u.by_condition || {})[COND_KEY[c]];
+      by[c] = x && x.median_usd != null ? x.median_usd : u.median_usd;
+    });
+  }
+  return {
+    id: d.pokeinvest_id, tcg: String(d.tcgplayer_id || ''), card: s.card, printing: s.printing, number: s.number,
+    set: String(d.set_name || '').replace(/^Pokemon /, ''), page: d.page_url || '',
+    psa9: grade('9'), psa10: grade('10'),
+    raw: u ? { by: by, last: (u.newest_sale || {}).usd, date: (u.newest_sale || {}).date || '', sales: u.sales, days: u.window_days } : null
+  };
+}
+
+/* PokeInvest is out for the month: our own count says so, or it answered 429. */
+function maxed_() {
+  var pr = PropertiesService.getScriptProperties(), m = Utilities.formatDate(new Date(), 'UTC', 'yyyyMM');
+  return pr.getProperty('OUT') === m || (!!key_() && used_() >= MONTHLY);
+}
+
+/* Price for one card, trying each free source in turn. about: {card, set, number, printing} */
+function prices_(id, about) {
+  if (!/^pi_\d+$/.test(id)) throw new Error('Unknown card.');
+  var cache = CacheService.getScriptCache(), hit = cache.get('p_' + id), why = '';
+  if (hit) return JSON.parse(hit);
+  var p = setMap_(id)[id];
+  if (!p && !maxed_()) {
+    try { p = shape_(call_('/api/prices/' + id)); } catch (e) { if (!about) throw e; why = e.message; }
+  }
+  if (p) { cache.put('p_' + id, JSON.stringify(p), 21600); return p; }
+  if (!about || !about.card) throw new Error(why || 'This month\'s PokeInvest lookups are used up. They reset on the 1st.');
+  p = { id: id, tcg: '', card: String(about.card).slice(0, 120), printing: String(about.printing || 'Regular').slice(0, 60), number: String(about.number || '').slice(0, 20), set: String(about.set || '').slice(0, 80), page: '', psa9: null, psa10: null, raw: null, later: true };
+  if (fromSheet_(p)) { cache.put('p_' + id, JSON.stringify(p), 3600); return p; }
+  try { fromSecond_(p); } catch (e) { }
+  if (!p.raw) {
+    try {
+      var d = tcgdex_([{ id: id, card: p.card, printing: p.printing, set: p.set, number: p.number, tcg: p.tcg }])[id] || {};
+      if (d.price != null) { p.raw = flat_(d.price); p.source = p.source || 'TCGplayer, by way of TCGdex'; }
+    } catch (e) { }
+  }
+  p.source = p.source || 'none';
+  cache.put('p_' + id, JSON.stringify(p), 3600);
+  return p;
+}
+
+/* A copy we already own and priced properly gives the same numbers for free. */
+function fromSheet_(p) {
+  var r = rows_().filter(function (x) { return x[COL['Card ID'] - 1] === p.id && x[COL['Priced on'] - 1] !== ''; }).pop();
+  if (!r) return false;
+  function g(h) { return r[COL[h] - 1]; }
+  function iso(v) { return v ? Utilities.formatDate(new Date(v), Session.getScriptTimeZone(), 'yyyy-MM-dd') : ''; }
+  p.tcg = String(g('TCG ID') || ''); p.page = String(g('Price page') || ''); p.source = 'your copy checked ' + Utilities.formatDate(new Date(g('Priced on')), Session.getScriptTimeZone(), 'MMM d, yyyy');
+  if (g('PSA 9 last sold') !== '') p.psa9 = { last: g('PSA 9 last sold'), date: iso(g('PSA 9 sold on')), typical: g('PSA 9 typical'), sales: null, days: null };
+  if (g('PSA 10 last sold') !== '') p.psa10 = { last: g('PSA 10 last sold'), date: '', typical: null, sales: null, days: null };
+  if (g('Ungraded price') !== '') { p.raw = flat_(g('Ungraded price')); p.raw.last = g('Ungraded last sold') === '' ? null : g('Ungraded last sold'); p.raw.date = iso(g('Ungraded sold on')); }
+  return true;
+}
+
+function flat_(v) {
+  var by = {};
+  CONDITIONS.forEach(function (c) { by[c] = v; });
+  return { by: by, last: null, date: '', sales: null, days: null };
+}
+
+/* Fills p from PokemonPriceTracker, only when name and number both match. */
+function fromSecond_(p) {
+  var k = PropertiesService.getScriptProperties().getProperty('SECOND_KEY');
+  if (!k || !(p.printing === 'Regular' || p.printing === 'Holo')) return;
+  var res = UrlFetchApp.fetch(PPT + '/api/v2/cards?limit=1&includeEbay=true&search=' + encodeURIComponent(p.card + ' ' + p.number + ' ' + p.set), { muteHttpExceptions: true, headers: { Authorization: 'Bearer ' + k } });
+  if (res.getResponseCode() !== 200) return;
+  var d = JSON.parse(res.getContentText()).data;
+  if (Array.isArray(d)) d = d[0];
+  if (!d || short_(d.cardNumber) !== short_(p.number) || plain_(d.name).indexOf(plain_(p.card)) !== 0) return;
+  var n = plain_(d.setName), m = plain_(p.set);
+  if (m !== 'promo' && n.indexOf(m) < 0 && m.indexOf(n) < 0) return;
+  p.tcg = String(d.tcgPlayerId || ''); p.source = 'PokemonPriceTracker';
+  p.psa9 = nine_(d, 'psa9'); p.psa10 = nine_(d, 'psa10');
+  if ((d.prices || {}).market != null) p.raw = flat_(d.prices.market);
+}
+
+/* One grade in PokemonPriceTracker's answer: newest day's average if given, else its current estimate. */
+function nine_(d, g) {
+  var e = d.ebay || {}, x = (e.salesByGrade || {})[g], h = (e.priceHistory || {})[g] || {}, day = Object.keys(h).sort().pop();
+  if (!x) return null;
+  var now = (x.smartMarketPrice || {}).price != null ? x.smartMarketPrice.price : x.medianPrice;
+  if (now == null) return null;
+  return { last: day && h[day].average != null ? h[day].average : now, date: String(day || x.lastSaleDate || '').slice(0, 10), typical: x.medianPrice != null ? x.medianPrice : now, sales: x.count, days: null };
+}
+
+/* ---------- called by the app ---------- */
+
+function start() {
+  var set = settings_();
+  var pr = PropertiesService.getScriptProperties(), out = maxed_(), last = Number(pr.getProperty('LAST_SYNC') || 0);
+  var daily = JSON.parse(pr.getProperty('LAST_DAILY') || 'null');
+  if (daily) daily.on = Utilities.formatDate(new Date(daily.t), Session.getScriptTimeZone(), 'MMM d, yyyy');
+  var bk = JSON.parse(pr.getProperty('BACKUP') || 'null');
+  if (bk) bk.on = Utilities.formatDate(new Date(bk.t), Session.getScriptTimeZone(), 'MMM d, yyyy');
+  return { version: VERSION, tally: tally(), piles: piles_(), backup: bk, out: out, daily: daily, weekly: pr.getProperty('WEEKLY') === '2', hasSecond: !!pr.getProperty('SECOND_KEY'), lastSync: last ? Utilities.formatDate(new Date(last), Session.getScriptTimeZone(), 'MMM d, yyyy') : '', hasKey: !!key_(), used: used_(), settings: set, sheetUrl: SpreadsheetApp.getActive().getUrl(), sheetId: SpreadsheetApp.getActive().getId() };
+}
+
+function settings_() {
+  var s = SpreadsheetApp.getActive().getSheetByName(SUM);
+  return {
+    min: Number(s.getRange('B10').getValue()) || 0,
+    lose: Number(s.getRange('E10').getValue()) || 0, gain10: Number(s.getRange('E11').getValue()) || 0,
+    fees: s.getRange('A14:B19').getValues().filter(function (r) { return r[1] !== ''; })
+      .map(function (r) { return [Number(r[0]), Number(r[1])]; })
+  };
+}
+
+/* PSA fee for cards up to $500: 39.99 is the Value level, 31.99 is Bulk. Every verdict follows it. */
+function setFee(v) {
+  v = Number(v);
+  if (!(v > 0 && v < 500)) throw new Error('Enter a fee between $1 and $500.');
+  SpreadsheetApp.getActive().getSheetByName(SUM).getRange('B14').setValue(v);
+  SpreadsheetApp.flush();
+  return settings_();
+}
+
+function saveSecondKey(k) {
+  k = String(k || '').trim();
+  if (!k) throw new Error('Paste the key first.');
+  var res = UrlFetchApp.fetch(PPT + '/api/v2/cards?tcgPlayerId=42382&limit=1', { muteHttpExceptions: true, headers: { Authorization: 'Bearer ' + k } });
+  if (res.getResponseCode() === 401 || res.getResponseCode() === 403) throw new Error('PokemonPriceTracker did not accept that key.');
+  PropertiesService.getScriptProperties().setProperty('SECOND_KEY', k);
+  return true;
+}
+
+function getFreeKey(email) {
+  var res = UrlFetchApp.fetch(API + '/data-api/free', {
+    method: 'post', contentType: 'application/json', payload: JSON.stringify({ email: email }), muteHttpExceptions: true
+  });
+  var code = res.getResponseCode(), b = {};
+  try { b = JSON.parse(res.getContentText()); } catch (e) { }
+  if (code === 200 && b.api_key) { saveKey(b.api_key); return { ok: true }; }
+  if (code === 409) return { ok: false, message: 'That email already has a key, and it was just emailed to you. Paste it below.' };
+  return { ok: false, message: b.error || 'The key service did not answer. Try again later.' };
+}
+
+function saveKey(k) {
+  k = String(k || '').trim();
+  if (!k) throw new Error('Paste the key first.');
+  PropertiesService.getScriptProperties().setProperty('PRICE_KEY', k);
+  return true;
+}
+
+/* Photo in, card and prices out. Lists every printing that shares the artwork. */
+function scan(b64) {
+  var blob = Utilities.newBlob(Utilities.base64Decode(b64), 'image/jpeg', 'card.jpg');
+  var d = call_('/api/identify', { method: 'post', payload: { image: blob } });
+  var all = d.candidates || [], best = d.best || all[0];
+  if (!best) return { found: false };
+  var twins = all.filter(function (c) { return c.twin && c.id !== best.id; });
+  var others = all.filter(function (c) { return !c.twin && c.id !== best.id; });
+  var common = null;
+  if (twins.length) {
+    var plain = [best].concat(twins).filter(function (c) { return /^(Regular|Holo)$/.test(split_(c.name).printing); });
+    var rest = [best].concat(twins).filter(function (c) { return plain.indexOf(c) < 0; });
+    if (plain.length === 1 && rest.every(function (c) { return /prize pack|stamp|staff|league|prerelease|play!|championship|winner|promo/i.test(split_(c.name).printing); })) {
+      common = plain[0];
+      twins = rest; best = common;
+    }
+  }
+  var out = {
+    common: !!common, found: true, match: Number(best.similarity) || 0, used: 0, best: lite_(best), printings: twins.length ? [best].concat(twins).map(lite_) : [],
+    others: others.map(lite_), unsure: best.confidence === 'possible' || Number(best.similarity) < 0.75,
+    slab: slab_(d.slab), prices: null, owned: {}
+  };
+  [best].concat(all).forEach(function (c) { out.owned[c.id] = 0; });
+  countOwned_(out.owned);
+  if ((!twins.length || common) && !out.unsure) {
+    try { out.prices = prices_(best.id, out.best); } catch (e) { out.priceError = e.message; }
+  }
+  out.used = used_();
+  return out;
+}
+
+function slab_(s) {
+  if (!s) return '';
+  if (typeof s === 'string') return s;
+  return [s.grader || s.company || s.grading_company || '', s.grade || ''].join(' ').trim();
+}
+
+function countOwned_(map) {
+  rows_().forEach(function (r) {
+    var id = r[COL['Card ID'] - 1];
+    if (id in map && !gone_(r[COL['Status'] - 1])) map[id]++;
+  });
+}
+
+function price(id, about) {
+  var owned = {}; owned[id] = 0; countOwned_(owned);
+  return { prices: prices_(id, about), owned: owned[id] };
+}
+
+function find(q) {
+  var d = call_('/api/search?limit=12&q=' + encodeURIComponent(q));
+  return (d.cards || []).filter(function (c) { return c.type === 'card'; }).map(lite_);
+}
+
+function day_(s) {
+  var m = String(s || '').match(/^(\d{4})-(\d\d)-(\d\d)/);
+  return m ? new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3])) : '';
+}
+function n_(v) { return v == null ? '' : v; }
+
+function priceCells_(p, condition) {
+  var a = p.psa9 || {}, b = p.raw || { by: {} }, c = p.psa10 || {};
+  return [n_(a.last), day_(a.date), n_(a.typical), n_(b.by[condition]), n_(b.last), day_(b.date), n_(c.last)];
+}
+
+function row_(r, now, p, item) {
+  var condition = CONDITIONS.indexOf(item.condition) < 0 ? CONDITIONS[0] : item.condition;
+  var status = STATUSES.indexOf(item.status) < 0 ? STATUSES[0] : item.status;
+  var slab = String(item.notes || '').match(/^PSA (\d+(?:\.\d)?)$/i), grade = status === 'Graded' && slab ? Number(slab[1]) : '';
+  var f = formulas_(r), image = /^https:\/\//.test(item.image || '') ? item.image : '';
+  return [now, p.card, p.printing, p.set, p.number, condition, status]
+    .concat(priceCells_(p, condition), [f.fee, f.gain, f.verdict, p.later ? '' : now, String(item.notes || '').replace(/^[=+@-]/, "'$&"), p.page, image, p.id, item.rowId, p.tcg || '', '', '', '', '', pile_(item.pile), '', '', grade, worth_(r, grade)]);
+}
+function pile_(t) { return String(t || '').replace(/\s+/g, ' ').replace(/^[=+@-]+/, '').trim().slice(0, 40); }
+
+/* What a graded card is worth: follows the PSA 9 or 10 sale, else typed in. */
+function worth_(r, grade, typed) {
+  if (typed !== undefined && typed !== '' && typed !== null) return Number(typed);
+  return grade === 10 ? '=IF(N' + r + '="","",N' + r + ')' : grade === 9 ? '=IF(H' + r + '="","",H' + r + ')' : '';
+}
+
+/* ---------- piles, for one card or hundreds ---------- */
+
+function change_(rowIds, fn) {
+  var want = {}, n = 0;
+  rowIds.slice(0, 6000).forEach(function (x) { want[x] = 1; });
+  var lock = LockService.getScriptLock();
+  lock.waitLock(30000);
+  try {
+    var s = SpreadsheetApp.getActive().getSheetByName(INV);
+    rows_().forEach(function (r, i) { if (r[COL['Row ID'] - 1] && want[r[COL['Row ID'] - 1]]) { fn(s, r, i + 2); n++; } });
+    return n;
+  } finally { lock.releaseLock(); }
+}
+
+/* Writes one whole column at once, so moving 1,000 cards is as quick as moving one. */
+function column_(head, fn) {
+  var lock = LockService.getScriptLock();
+  lock.waitLock(30000);
+  try {
+    var all = rows_(), n = 0;
+    if (!all.length) return 0;
+    var out = all.map(function (r) { var v = fn(r); if (v !== undefined) { n++; return [v]; } return [r[COL[head] - 1]]; });
+    SpreadsheetApp.getActive().getSheetByName(INV).getRange(2, COL[head], out.length, 1).setValues(out);
+    return n;
+  } finally { lock.releaseLock(); }
+}
+
+function moveCards(rowIds, pile) {
+  var want = {}; pile = pile_(pile);
+  rowIds.forEach(function (x) { want[x] = 1; });
+  column_('Pile', function (r) { return r[COL['Row ID'] - 1] && want[r[COL['Row ID'] - 1]] ? pile : undefined; });
+  return piles_();
+}
+
+/* Renames a pile. Giving it the name of another pile merges the two. */
+function renamePile(from, to) {
+  to = pile_(to);
+  column_('Pile', function (r) { return r[COL['Pile'] - 1] !== '' && String(r[COL['Pile'] - 1]) === from ? to : undefined; });
+  return piles_();
+}
+
+function piles_() {
+  var by = {};
+  rows_().forEach(function (r) {
+    if (!r[COL['Row ID'] - 1] || gone_(r[COL['Status'] - 1])) return;
+    var k = String(r[COL['Pile'] - 1]), b = by[k] = by[k] || { name: k, n: 0, raw: 0, nine: 0 };
+    b.n++; b.raw += Number(r[COL['Ungraded price'] - 1]) || 0; b.nine += Number(r[COL['PSA 9 last sold'] - 1]) || 0;
+  });
+  return Object.keys(by).sort(function (a, b) { return a.localeCompare(b, undefined, { numeric: true }); }).map(function (k) { return by[k]; });
+}
+
+/* ---------- PSA orders ---------- */
+
+/* One order: the total paid (shipping included) is split evenly over its cards. */
+function orderCost(rowIds, total) {
+  total = Number(total);
+  if (!(total >= 0) || !rowIds.length) throw new Error('Enter what the whole order cost.');
+  var each = Math.round(total / rowIds.length * 100) / 100;
+  change_(rowIds, function (s, r, i) { s.getRange(i, COL['PSA cost']).setValue(each); });
+  return collection();
+}
+
+function gradeCard(rowId, grade, value) {
+  grade = Number(grade);
+  if (!(grade >= 1 && grade <= 10)) throw new Error('Pick the grade PSA gave it.');
+  if (value !== '' && value != null && !(Number(value) >= 0)) throw new Error('Enter the value as a number.');
+  if (!change_([rowId], function (s, r, i) {
+    s.getRange(i, COL['Status']).setValue('Graded');
+    s.getRange(i, COL['PSA grade'], 1, 2).setValues([[grade, worth_(i, grade, value)]]);
+  })) throw new Error('That card is no longer in the sheet.');
+  return collection();
+}
+
+/* ---------- set checklist ---------- */
+
+function dexSets_() {
+  var cache = CacheService.getScriptCache(), hit = cache.get('dexsets');
+  if (hit) return JSON.parse(hit);
+  var res = UrlFetchApp.fetch(DEX + '/sets', { muteHttpExceptions: true });
+  if (res.getResponseCode() !== 200) throw new Error('The set list is not answering. Try again in a minute.');
+  var out = {};
+  JSON.parse(res.getContentText()).forEach(function (x) { out[plain_(x.name)] = [x.id, (x.cardCount || {}).total || 0]; });
+  cache.put('dexsets', JSON.stringify(out), 21600);
+  return out;
+}
+function dexFind_(sets, name) {
+  var n = plain_(name);
+  return sets[n] || sets[n.replace(/^scarletviolet(?=.)/, '')] || sets[n.replace(/^swordshield(?=.)/, '')] || null;
+}
+
+function ownedBySet_() {
+  var by = {};
+  rows_().forEach(function (r) {
+    if (!r[COL['Row ID'] - 1] || gone_(r[COL['Status'] - 1])) return;
+    var k = String(r[COL['Set'] - 1]), b = by[k] = by[k] || { name: k, cards: 0, have: {} };
+    b.cards++; b.have[short_(r[COL['No.'] - 1])] = 1;
+  });
+  return by;
+}
+
+function checklists() {
+  var by = ownedBySet_(), sets = {}, note = '';
+  try { sets = dexSets_(); } catch (e) { note = e.message; }
+  return { note: note, sets: Object.keys(by).map(function (k) {
+    var d = dexFind_(sets, k), n = Object.keys(by[k].have).length;
+    return { name: k, cards: by[k].cards, have: d ? Math.min(n, d[1]) : n, total: d ? d[1] : 0 };
+  }).sort(function (a, b) { return (b.total ? b.have / b.total : 0) - (a.total ? a.have / a.total : 0) || b.cards - a.cards; }) };
+}
+
+function checklist(name) {
+  var d = dexFind_(dexSets_(), name), mine = (ownedBySet_()[name] || { have: {} }).have;
+  if (!d) throw new Error('No checklist for this set.');
+  var res = UrlFetchApp.fetch(DEX + '/sets/' + d[0], { muteHttpExceptions: true });
+  if (res.getResponseCode() !== 200) throw new Error('The checklist is not answering. Try again in a minute.');
+  return { name: name, cards: (JSON.parse(res.getContentText()).cards || []).map(function (c) {
+    return { n: String(c.localId), card: c.name, image: c.image ? c.image + '/low.webp' : '', have: !!mine[short_(c.localId)] };
+  }) };
+}
+
+/* ---------- daily total and backup ---------- */
+
+function logValue_() {
+  var n = 0, raw = 0, nine = 0;
+  rows_().forEach(function (r) {
+    if (!r[COL['Row ID'] - 1] || gone_(r[COL['Status'] - 1])) return;
+    n++; raw += Number(r[COL['Ungraded price'] - 1]) || 0; nine += Number(r[COL['PSA 9 last sold'] - 1]) || 0;
+  });
+  if (!n) return;
+  var v = SpreadsheetApp.getActive().getSheetByName(VAL), last = v.getLastRow(), now = new Date(), tz = Session.getScriptTimeZone(), line = [[now, n, Math.round(raw * 100) / 100, Math.round(nine * 100) / 100]];
+  function d(x) { return Utilities.formatDate(new Date(x), tz, 'yyyy-MM-dd'); }
+  if (last > 1 && d(v.getRange(last, 1).getValue()) === d(now)) v.getRange(last, 1, 1, 4).setValues(line);
+  else append_(VAL, line);
+}
+
+function valueLog() {
+  var v = SpreadsheetApp.getActive().getSheetByName(VAL), n = v ? v.getLastRow() - 1 : 0, tz = Session.getScriptTimeZone();
+  if (n < 1) return [];
+  var take = Math.min(n, 366);
+  return v.getRange(n + 2 - take, 1, take, 4).getValues().map(function (r) {
+    return { on: Utilities.formatDate(new Date(r[0]), tz, 'MMM d, yyyy'), t: +new Date(r[0]), n: Number(r[1]), raw: Number(r[2]), nine: Number(r[3]) };
+  });
+}
+
+/* Copies the inventory into a second Google Sheet, one tab a day, last 10 kept. */
+function backup_(tag) {
+  var props = PropertiesService.getScriptProperties(), id = props.getProperty('BACKUP_ID'), file = null, all = rows_(), now = new Date();
+  if (!all.length) return null;
+  if (id) { try { file = SpreadsheetApp.openById(id); } catch (e) { file = null; } }
+  if (!file) {
+    file = SpreadsheetApp.create('Pokemon Card Inventory - backups');
+    props.setProperty('BACKUP_ID', file.getId());
+  }
+  var name = Utilities.formatDate(now, Session.getScriptTimeZone(), 'yyyy-MM-dd') + (tag || ''), old = file.getSheetByName(name), t = file.insertSheet('new ' + now.getTime(), 0);
+  if (t.getMaxRows() < all.length + 1) t.insertRowsAfter(t.getMaxRows(), all.length + 1 - t.getMaxRows());
+  if (t.getMaxColumns() < HEAD.length) t.insertColumnsAfter(t.getMaxColumns(), HEAD.length - t.getMaxColumns());
+  ['No.', 'TCG ID', 'Pile'].forEach(function (h) { t.getRange(1, COL[h], all.length + 1, 1).setNumberFormat('@'); });
+  t.getRange(1, 1, all.length + 1, HEAD.length).setValues([HEAD].concat(all));
+  if (old) file.deleteSheet(old);
+  t.setName(name);
+  file.getSheets().filter(function (x) { return /^\d{4}-\d\d-\d\d/.test(x.getName()); })
+    .sort(function (a, b) { return a.getName() < b.getName() ? 1 : -1; }).slice(10).forEach(function (x) { file.deleteSheet(x); });
+  props.setProperty('BACKUP', JSON.stringify({ t: +now, n: all.length }));
+  return { on: Utilities.formatDate(now, Session.getScriptTimeZone(), 'MMM d, yyyy'), n: all.length, url: file.getUrl() };
+}
+function backupNow() { return backup_(''); }
+
+/* In the sheet: Card Scanner > Restore a backup. Today's version is saved first. */
+function restoreBackup() {
+  if (fresh_()) return globalThis.restoreBackup();
+  var ui = SpreadsheetApp.getUi(), id = PropertiesService.getScriptProperties().getProperty('BACKUP_ID');
+  if (!id) { ui.alert('There is no backup yet.'); return; }
+  var file = SpreadsheetApp.openById(id), names = file.getSheets().map(function (x) { return x.getName(); }).filter(function (n) { return /^\d{4}-\d\d-\d\d/.test(n); }).sort().reverse();
+  var a = ui.prompt('Restore a backup', 'Type the one you want:\n' + names.join('\n'), ui.ButtonSet.OK_CANCEL);
+  if (a.getSelectedButton() !== ui.Button.OK) return;
+  if (names.indexOf(a.getResponseText().trim()) < 0) { ui.alert('No backup has that name.'); return; }
+  ui.alert(restore_(a.getResponseText().trim()) + ' cards restored.');
+}
+function restore_(name) {
+  var file = SpreadsheetApp.openById(PropertiesService.getScriptProperties().getProperty('BACKUP_ID')), t = file.getSheetByName(name), n = t.getLastRow() - 1, w = t.getLastColumn();
+  if (n < 1) throw new Error('That backup is empty.');
+  var head = t.getRange(1, 1, 1, w).getValues()[0], data = t.getRange(2, 1, n, w).getValues();
+  backup_(' before restore');
+  var lock = LockService.getScriptLock();
+  lock.waitLock(30000);
+  try {
+    var s = SpreadsheetApp.getActive().getSheetByName(INV), last = s.getLastRow();
+    var rows = data.map(function (d, i) {
+      var r = HEAD.map(function (h) { var k = head.indexOf(h); return k < 0 ? '' : d[k]; }), f = formulas_(i + 2), g = r[COL['PSA grade'] - 1];
+      r[COL['Grading fee'] - 1] = f.fee; r[COL['Gain at PSA 9'] - 1] = f.gain; r[COL['Verdict'] - 1] = f.verdict;
+      var v = r[COL['Graded value'] - 1], auto = g === 10 ? r[COL['PSA 10 last sold'] - 1] : g === 9 ? r[COL['PSA 9 last sold'] - 1] : null;
+      if (auto !== null && v === auto) r[COL['Graded value'] - 1] = worth_(i + 2, g);
+      return r;
+    });
+    if (last > 1) s.getRange(2, 1, last - 1, HEAD.length).clearContent();
+    append_(INV, rows);
+    return rows.length;
+  } finally { lock.releaseLock(); }
+}
+
+function name_(p) { return p.card + (p.printing === 'Regular' ? '' : ' (' + p.printing + ')'); }
+
+/* items: [{id, condition, status, image, notes, rowId}]. A rowId already in the sheet is skipped, so a retry never adds twice. */
+function addMany(items) {
+  items = items.slice(0, 100);
+  var known = setMap_(), prices = {};
+  items.forEach(function (x) { if (!prices[x.id]) prices[x.id] = known[x.id] || prices_(x.id, x); });
+  var lock = LockService.getScriptLock();
+  lock.waitLock(20000);
+  try {
+    var s = SpreadsheetApp.getActive().getSheetByName(INV), start = s.getLastRow() + 1, now = new Date(), have = {}, rows = [], hist = [];
+    if (start > 2) s.getRange(2, COL['Row ID'], start - 2, 1).getValues().forEach(function (v) { have[v[0]] = 1; });
+    items.forEach(function (x) {
+      if (!/^[\w-]{8,60}$/.test(x.rowId || '') || have[x.rowId]) return;
+      have[x.rowId] = 1;
+      var p = prices[x.id], v = row_(start + rows.length, now, p, x);
+      rows.push(v);
+      hist.push([now, name_(p), p.set, v[COL['PSA 9 last sold'] - 1], v[COL['Ungraded price'] - 1], p.id, v[COL['PSA 9 sold on'] - 1]]);
+    });
+    append_(INV, rows);
+    append_(HIST, hist);
+    return items.map(function (x) { return x.rowId; });
+  } finally { lock.releaseLock(); }
+}
+
+/* For checking the app against the stack of cards in your hand. */
+function tally() {
+  var tz = Session.getScriptTimeZone(), today = Utilities.formatDate(new Date(), tz, 'yyyy-MM-dd'), out = { total: 0, today: 0 };
+  rows_().forEach(function (r) {
+    if (!r[COL['Row ID'] - 1] || gone_(r[COL['Status'] - 1])) return;
+    out.total++;
+    if (r[0] && Utilities.formatDate(new Date(r[0]), tz, 'yyyy-MM-dd') === today) out.today++;
+  });
+  return out;
+}
+
+function addCard(item) {
+  item.rowId = Utilities.getUuid();
+  addMany([item]);
+  return { rowId: item.rowId };
+}
+
+/* ---------- whole sets: one lookup per 10 cards ---------- */
+
+function setRows_() {
+  var t = SpreadsheetApp.getActive().getSheetByName(SETS), n = t ? t.getLastRow() - 1 : 0;
+  return n > 0 ? t.getRange(2, 1, n, SETHEAD.length).getValues() : [];
+}
+
+/* Prices from sets loaded in the last 35 days, by card ID. */
+function setMap_(only) {
+  var out = {}, since = Date.now() - 35 * 864e5;
+  setRows_().forEach(function (r) { if ((!only || r[2] === only) && +new Date(r[5]) > since) out[r[2]] = JSON.parse(r[4]); });
+  return out;
+}
+
+function fetchSet_(key) {
+  if (!/^[a-z0-9-]{1,80}$/.test(key)) throw new Error('Unknown set.');
+  if (!key_()) throw new Error('Loading a set needs the free key. Get it under More.');
+  var res = UrlFetchApp.fetch(API + '/api/set-prices/' + key, { muteHttpExceptions: true, headers: { 'X-API-Key': key_() } });
+  if (res.getResponseCode() === 429) throw new Error('Not enough lookups left this month to load this set. Nothing was used.');
+  if (res.getResponseCode() === 404) throw new Error('That set could not be loaded.');
+  var d = read_(res), cards = (d.cards || []).filter(function (c) { return !c.sealed && c.pokeinvest_id; });
+  count_(d.calls_counted || Math.ceil((d.cards || []).length / 10));
+  if (!cards.length) throw new Error('That set has no cards on record.');
+  var now = new Date(), out = {}, rows = cards.map(function (c) {
+    var x = shape_({ pokeinvest_id: c.pokeinvest_id, name: c.name, set_name: d.set_name, graded: c.graded, ungraded: c.ungraded, page_url: '', tcgplayer_id: c.tcgplayer_id });
+    if (c.number) x.number = String(c.number);
+    out[x.id] = x;
+    return [key, x.set, x.id, x.number, JSON.stringify(x), now];
+  });
+  var lock = LockService.getScriptLock();
+  lock.waitLock(30000);
+  try {
+    var t = SpreadsheetApp.getActive().getSheetByName(SETS), old = setRows_(), first = -1, n = 0;
+    old.forEach(function (r, i) { if (r[0] === key) { if (first < 0) first = i; n++; } });
+    append_(SETS, rows);
+    if (n) t.deleteRows(first + 2, n);
+  } finally { lock.releaseLock(); }
+  return out;
+}
+
+function loadSet(key) { fetchSet_(key); return setCards(key); }
+
+function setCards(key) {
+  var owned = {}, name = '', since = '';
+  rows_().forEach(function (r) { if (!gone_(r[COL['Status'] - 1])) owned[r[COL['Card ID'] - 1]] = (owned[r[COL['Card ID'] - 1]] || 0) + 1; });
+  var cards = setRows_().filter(function (r) { return r[0] === key; }).map(function (r) {
+    var x = JSON.parse(r[4]);
+    name = r[1]; since = Utilities.formatDate(new Date(r[5]), Session.getScriptTimeZone(), 'MMM d, yyyy');
+    return { id: x.id, card: x.card, printing: x.printing, number: x.number, psa9: x.psa9 && x.psa9.last, psa10: x.psa10 && x.psa10.last, raw: x.raw && x.raw.by[CONDITIONS[0]], owned: owned[x.id] || 0 };
+  });
+  return { key: key, name: name, loaded: since, cards: cards, used: used_() };
+}
+
+/* Sets already loaded, newest first. */
+function mySets() {
+  var by = {}, since = Date.now() - 35 * 864e5;
+  setRows_().forEach(function (r) { var b = by[r[0]] = by[r[0]] || { key: r[0], name: r[1], n: 0, t: +new Date(r[5]) }; b.n++; });
+  return Object.keys(by).map(function (k) { by[k].old = by[k].t < since; return by[k]; }).sort(function (a, b) { return b.t - a.t; });
+}
+
+function findSets(q) {
+  var seen = {}, out = [];
+  (call_('/api/search?limit=25&q=' + encodeURIComponent(q)).cards || []).forEach(function (c) {
+    var m = String(c.page_url || '').match(/\/card\/([a-z0-9-]+)\//);
+    if (m && c.type === 'card' && !seen[m[1]]) { seen[m[1]] = 1; out.push({ key: m[1], name: c.set }); }
+  });
+  return out;
+}
+
+function history_(rows) { append_(HIST, rows); }
+
+function append_(tab, rows) {
+  if (!rows.length) return;
+  var h = SpreadsheetApp.getActive().getSheetByName(tab), r = h.getLastRow() + 1;
+  if (r + rows.length > h.getMaxRows()) h.insertRowsAfter(h.getMaxRows(), rows.length + 500);
+  h.getRange(r, 1, rows.length, rows[0].length).setValues(rows);
+}
+
+function rows_() {
+  var s = SpreadsheetApp.getActive().getSheetByName(INV), n = s.getLastRow() - 1;
+  return n > 0 ? s.getRange(2, 1, n, HEAD.length).getValues() : [];
+}
+
+function rowOf_(rowId) {
+  var all = rows_();
+  for (var i = 0; i < all.length; i++) if (rowId && all[i][COL['Row ID'] - 1] === rowId) return i + 2;
+  throw new Error('That card is no longer in the sheet.');
+}
+
+/* Undo for a whole album page. Rows already gone are fine. */
+function removeCards(rowIds) {
+  rowIds = (rowIds || []).slice(0, 50);
+  var lock = LockService.getScriptLock();
+  lock.waitLock(20000);
+  try {
+    var s = SpreadsheetApp.getActive().getSheetByName(INV), last = s.getLastRow();
+    if (last < 2) return true;
+    var ids = s.getRange(2, COL['Row ID'], last - 1, 1).getValues();
+    for (var i = ids.length - 1; i >= 0; i--) if (ids[i][0] && rowIds.indexOf(ids[i][0]) >= 0) s.deleteRow(i + 2);
+    return true;
+  } finally { lock.releaseLock(); }
+}
+
+function removeCard(rowId) {
+  var lock = LockService.getScriptLock();
+  lock.waitLock(20000);
+  try {
+    SpreadsheetApp.getActive().getSheetByName(INV).deleteRow(rowOf_(rowId));
+    return true;
+  } finally { lock.releaseLock(); }
+}
+
+function setStatus(rowId, status) {
+  if (STATUSES.indexOf(status) < 0) throw new Error('Unknown status.');
+  var lock = LockService.getScriptLock();
+  lock.waitLock(20000);
+  try {
+    var s = SpreadsheetApp.getActive().getSheetByName(INV), r = rowOf_(rowId);
+    s.getRange(r, COL['Status']).setValue(status);
+    if (status === 'At PSA' && s.getRange(r, COL['PSA sent on']).getValue() === '') {
+      s.getRange(r, COL['PSA sent on'], 1, 2).setValues([[new Date(), s.getRange(r, COL['Grading fee']).getValue()]]);
+    }
+    if (status === 'At PSA' || gone_(status)) {
+      var note = String(s.getRange(r, COL['Notes']).getValue() || '');
+      s.getRange(r, COL['Notes']).setValue((note ? note + '; ' : '') + status + ' ' + Utilities.formatDate(new Date(), Session.getScriptTimeZone(), 'MMM d, yyyy'));
+    }
+    return String(s.getRange(r, COL['Notes']).getValue() || '');
+  } finally { lock.releaseLock(); }
+}
+
+/* Same change for many cards at once. */
+function setStatusMany(rowIds, status) {
+  if (STATUSES.indexOf(status) < 0) throw new Error('Unknown status.');
+  var now = new Date(), day = Utilities.formatDate(now, Session.getScriptTimeZone(), 'MMM d, yyyy');
+  var want = {}; rowIds.forEach(function (x) { want[x] = 1; });
+  var mine = function (r) { return r[COL['Row ID'] - 1] && want[r[COL['Row ID'] - 1]]; };
+  if (status === 'At PSA') {
+    var first = {};
+    column_('PSA sent on', function (r) { if (mine(r) && r[COL['PSA sent on'] - 1] === '') { first[r[COL['Row ID'] - 1]] = 1; return now; } });
+    column_('PSA cost', function (r) { if (first[r[COL['Row ID'] - 1]]) return r[COL['Grading fee'] - 1]; });
+  }
+  if (status === 'At PSA' || gone_(status)) column_('Notes', function (r) { if (mine(r)) { var o = String(r[COL['Notes'] - 1] || ''); return (o ? o + '; ' : '') + status + ' ' + day; } });
+  column_('Status', function (r) { if (mine(r)) return status; });
+  return collection();
+}
+
+function collection() {
+  SpreadsheetApp.flush();
+  var tz = Session.getScriptTimeZone();
+  function d(v) { return v instanceof Date ? Utilities.formatDate(v, tz, 'MMM d, yyyy') : ''; }
+  function num(v) { return v === '' || isNaN(v) ? null : Number(v); }
+  return rows_().filter(function (r) { return r[COL['Row ID'] - 1]; }).map(function (r) {
+    function c(h) { return r[COL[h] - 1]; }
+    return {
+      rowId: c('Row ID'), card: String(c('Card')), printing: String(c('Printing')), set: String(c('Set')), number: String(c('No.')),
+      condition: c('Condition'), status: c('Status'), psa9: num(c('PSA 9 last sold')), psa9on: d(c('PSA 9 sold on')),
+      raw: num(c('Ungraded price')), psa10: num(c('PSA 10 last sold')), gain: num(c('Gain at PSA 9')), verdict: String(c('Verdict')),
+      id: String(c('Card ID')), notes: String(c('Notes')), second: num(c('PSA 9 second price')), tcgp: num(c('TCGplayer price')), pile: String(c('Pile')), sent: d(c('PSA sent on')), cost: num(c('PSA cost')), grade: num(c('PSA grade')), worth: num(c('Graded value')), scanned: d(c('Scanned')), priced: d(c('Priced on')), image: String(c('Picture'))
+    };
+  });
+}
+
+/* Every price saved for one card, oldest first, one line per day. */
+function priceLog(id) {
+  var h = SpreadsheetApp.getActive().getSheetByName(HIST), n = h.getLastRow() - 1, tz = Session.getScriptTimeZone(), days = {}, out = [];
+  function d(v) { return v instanceof Date ? Utilities.formatDate(v, tz, 'MMM d, yyyy') : ''; }
+  if (n > 0) h.getRange(2, 1, n, 7).getValues().forEach(function (r) {
+    if (r[5] !== id) return;
+    var on = d(r[0]), line = { on: on, psa9: r[3] === '' ? null : Number(r[3]), sold: d(r[6]), raw: r[4] === '' ? null : Number(r[4]) };
+    if (on in days) out[days[on]] = line; else { days[on] = out.length; out.push(line); }
+  });
+  return out;
+}
+
+/* ---------- price sync ---------- */
+
+/* Checks cards that are due: valuable ones weekly, the rest monthly. Uses a whole-set lookup wherever that is cheaper. */
+function sync_(limit, now12, force) {
+  setup();
+  var began = Date.now(), day = 864e5, seen = {}, sizes = {}, setOf = {}, bySet = {}, singles = [], jobs = [], due = 0;
+  setRows_().forEach(function (r) { sizes[r[0]] = (sizes[r[0]] || 0) + 1; setOf[r[2]] = r[0]; });
+  rows_().forEach(function (r) {
+    var id = r[COL['Card ID'] - 1], top = Number(r[COL['PSA 9 last sold'] - 1] || 0) >= WEEKLY_FROM, t = +new Date(r[COL['Priced on'] - 1] || 0);
+    if (!/^pi_\d+$/.test(id) || seen[id] || gone_(r[COL['Status'] - 1])) return;
+    if (force) { if (!force[id]) return; }
+    else if (began - t < (top ? (now12 ? day / 2 : 6 * day) : 27 * day)) return;
+    seen[id] = 1; due++;
+    var m = String(r[COL['Price page'] - 1]).match(/\/card\/([a-z0-9-]+)\//), x = { id: id, top: top, t: t, set: setOf[id] || (m ? m[1] : '') };
+    if (x.set) (bySet[x.set] = bySet[x.set] || []).push(x); else singles.push(x);
+  });
+  Object.keys(bySet).forEach(function (k) {
+    var l = bySet[k], cost = sizes[k] ? Math.ceil(sizes[k] / 10) : 45;
+    if (key_() && l.length > cost) jobs.push({ set: k, cost: cost, top: l.some(function (x) { return x.top; }), t: Math.min.apply(null, l.map(function (x) { return x.t; })) });
+    else singles = singles.concat(l);
+  });
+  singles.forEach(function (x) { jobs.push({ id: x.id, cost: 1, top: x.top, t: x.t }); });
+  jobs.sort(function (a, b) { return (b.top - a.top) || (a.t - b.t); });
+  var got = {}, tried = 0, problem = '', room = Math.max(0, limit), one = [];
+  function flush() {
+    if (!one.length) return;
+    var part = one; one = [];
+    var answers = UrlFetchApp.fetchAll(part.map(function (id) { return request_('/api/prices/' + id); }));
+    tried += part.length;
+    answers.forEach(function (res, n) {
+      try { got[part[n]] = shape_(read_(res)); } catch (e) { if (res.getResponseCode() !== 404) problem = e.message; }
+    });
+  }
+  try {
+    for (var i = 0; i < jobs.length && !problem && Date.now() - began < 200000; i++) {
+      if (jobs[i].cost > room) continue;
+      room -= jobs[i].cost;
+      if (jobs[i].set) { var all = fetchSet_(jobs[i].set); for (var k in all) got[k] = all[k]; }
+      else { one.push(jobs[i].id); if (one.length === 10) flush(); }
+    }
+    if (!problem) flush();
+  } catch (e) { problem = e.message; }
+  if (tried) count_(tried);
+  var hit = Object.keys(seen).filter(function (id) { return got[id]; }).length;
+  var out = { updated: hit, left: due - hit, problem: problem, up: [], down: [], send: [] };
+  if (!out.updated) return out;
+  var lock = LockService.getScriptLock();
+  lock.waitLock(30000);
+  try {
+    var ss = SpreadsheetApp.getActive(), s = ss.getSheetByName(INV), now = new Date(), hist = [], log = [], done = {}, before = {}, cache = CacheService.getScriptCache();
+    var all2 = rows_(), a = COL['PSA 9 last sold'] - 1, prices = [], dates = [], tcgs = [];
+    all2.forEach(function (r) {
+      prices.push(r.slice(a, a + 7)); dates.push([r[COL['Priced on'] - 1]]); tcgs.push([r[COL['TCG ID'] - 1]]);
+      var p = got[r[COL['Card ID'] - 1]];
+      if (!p || gone_(r[COL['Status'] - 1])) return;
+      var cells = priceCells_(p, r[COL['Condition'] - 1]);
+      before[r[COL['Row ID'] - 1]] = r[COL['Verdict'] - 1];
+      prices[prices.length - 1] = cells; dates[dates.length - 1] = [now];
+      if (p.tcg) tcgs[tcgs.length - 1] = [p.tcg];
+      if (done[p.id]) return;
+      done[p.id] = 1;
+      cache.remove('p_' + p.id);
+      var name = name_(p);
+      if (cells[0] !== r[a] || cells[3] !== r[COL['Ungraded price'] - 1]) hist.push([now, name, p.set, cells[0], cells[3], p.id, cells[1]]);
+      [['PSA 9', r[COL['PSA 9 last sold'] - 1], cells[0], cells[1]], ['Ungraded', r[COL['Ungraded price'] - 1], cells[3], '']].forEach(function (x) {
+        if (x[2] === '' || (r[COL['Priced on'] - 1] === '' && x[1] !== '')) return;
+        var first = x[1] === '', diff = first ? 0 : Math.round((x[2] - x[1]) * 100) / 100;
+        if (!first && Math.abs(diff) < SMALLEST) return;
+        log.push([now, name, p.set, x[0], x[1], x[2], first ? '' : diff, first || !x[1] ? '' : diff / x[1], x[3], p.id]);
+        (first || diff > 0 ? out.up : out.down).push({ card: name, set: p.set, what: x[0], from: first ? null : x[1], to: x[2], diff: diff });
+      });
+    });
+    s.getRange(2, a + 1, prices.length, 7).setValues(prices);
+    s.getRange(2, COL['Priced on'], dates.length, 1).setValues(dates);
+    s.getRange(2, COL['TCG ID'], tcgs.length, 1).setValues(tcgs);
+    append_(HIST, hist);
+    append_(CHG, log);
+    SpreadsheetApp.flush();
+    rows_().forEach(function (r) {
+      var id = r[COL['Row ID'] - 1];
+      if (id in before && before[id] !== 'Send' && r[COL['Verdict'] - 1] === 'Send')
+        out.send.push({ card: String(r[COL['Card'] - 1]), gain: Number(r[COL['Gain at PSA 9'] - 1]) });
+    });
+  } finally { lock.releaseLock(); }
+  out.up.sort(function (a, b) { return b.diff - a.diff; });
+  if (out.send.length) {
+    var pr = PropertiesService.getScriptProperties(), kept = JSON.parse(pr.getProperty('SENDS') || '[]').concat(out.send);
+    pr.setProperty('SENDS', JSON.stringify(kept.slice(-40)));
+  }
+  return out;
+}
+
+/* Runs by itself every Sunday morning. Spreads the free lookups over the month and keeps 60 back for scanning. */
+function weeklySync() {
+  if (fresh_()) return globalThis.weeklySync();
+  var now = new Date(), props = PropertiesService.getScriptProperties(), days = new Date(now.getFullYear(), now.getMonth() + 1, 0).getDate() - now.getDate() + 1;
+  var r = sync_(Math.floor((MONTHLY - 60 - used_()) / Math.ceil(days / 7)));
+  props.setProperty('LAST_SYNC', String(+now));
+  week_(r);
+  r.send = JSON.parse(props.getProperty('SENDS') || '[]');
+  if (r.up.length || r.send.length || r.problem) mail_(r);
+  props.setProperty('SENDS', '[]');
+  return r;
+}
+
+/* Everything that moved in the last 7 days, daily checks included: first price against latest. */
+function week_(r) {
+  var c = SpreadsheetApp.getActive().getSheetByName(CHG), n = c.getLastRow() - 1, since = Date.now() - 7 * 864e5 + 36e5, by = {};
+  if (n > 0) c.getRange(2, 1, n, CHGHEAD.length).getValues().forEach(function (x) {
+    if (+new Date(x[0]) < since) return;
+    var k = x[9] + x[3], b = by[k] = by[k] || { card: String(x[1]), set: String(x[2]), what: String(x[3]), from: x[4] === '' ? null : Number(x[4]) };
+    b.to = Number(x[5]);
+  });
+  r.up = []; r.down = [];
+  Object.keys(by).forEach(function (k) {
+    var b = by[k]; b.diff = b.from === null ? 0 : Math.round((b.to - b.from) * 100) / 100;
+    if (b.from === null || b.diff > 0) r.up.push(b); else if (b.diff < 0) r.down.push(b);
+  });
+  r.up.sort(function (a, b) { return b.diff - a.diff; });
+}
+
+/* Runs by itself every morning with the two extra free sources. */
+function dailyCheck() {
+  if (fresh_()) return globalThis.dailyCheck();
+  setup();
+  var props = PropertiesService.getScriptProperties(), seen = {}, cards = [], now = new Date();
+  rows_().forEach(function (r) {
+    var id = r[COL['Card ID'] - 1];
+    if (!/^pi_\d+$/.test(id) || seen[id] || gone_(r[COL['Status'] - 1])) return;
+    seen[id] = 1;
+    function g(h) { return r[COL[h] - 1]; }
+    cards.push({ id: id, card: String(g('Card')), printing: String(g('Printing')), set: String(g('Set')), number: String(g('No.')), tcg: String(g('TCG ID') || ''),
+      raw: +new Date(g('Raw checked on') || 0), nine: +new Date(g('PSA 9 checked on') || 0), top: Number(g('PSA 9 last sold') || 0) >= WEEKLY_FROM,
+      sold: +new Date(g('PSA 9 sold on') || 0), priced: +new Date(g('Priced on') || 0) });
+  });
+  var dex = {}, nine = {}, notes = [];
+  try { dex = tcgdex_(cards.slice().sort(function (a, b) { return a.raw - b.raw; }).slice(0, 150)); } catch (e) { notes.push('TCGdex: ' + e.message); }
+  try { nine = second_(cards); } catch (e) { notes.push('PokemonPriceTracker: ' + e.message); }
+  var lock = LockService.getScriptLock(), log = [], out9 = maxed_() || MONTHLY - 60 - used_() <= 0, hist = [], moved = 0;
+  lock.waitLock(30000);
+  try {
+    var s = SpreadsheetApp.getActive().getSheetByName(INV), all = rows_(), a = COL['Raw checked on'] - 1, block = [], pics = [], ids = [], done = {};
+    all.forEach(function (r) {
+      var id = r[COL['Card ID'] - 1], b = r.slice(a, a + 4), pic = r[COL['Picture'] - 1], x = dex[id], y = nine[id];
+      if (x) {
+        if (x.price != null) {
+          var old = b[1], diff = old === '' ? 0 : Math.round((x.price - old) * 100) / 100;
+          if (Math.abs(diff) >= SMALLEST && Math.abs(diff) >= old * 0.1 && !done[id]) {
+            done[id] = 1;
+            log.push([now, name_({ card: r[COL['Card'] - 1], printing: r[COL['Printing'] - 1] }), r[COL['Set'] - 1], 'Ungraded (TCGplayer)', old, x.price, diff, old ? diff / old : '', '', id]);
+          }
+          b[1] = x.price;
+        }
+        b[0] = now;
+        if (!pic && x.image) pic = x.image;
+      }
+      if (y && out9 && y.last != null && y.day && y.sold > +new Date(r[COL['PSA 9 sold on'] - 1] || 0) + 432e5) {
+        var was = r[COL['PSA 9 last sold'] - 1], row = 2 + block.length, up = was === '' ? '' : Math.round((y.last - was) * 100) / 100;
+        s.getRange(row, COL['PSA 9 last sold'], 1, 2).setValues([[y.last, day_(y.day)]]);
+        if (!done['9' + id]) {
+          done['9' + id] = 1; moved++;
+          var full = name_({ card: r[COL['Card'] - 1], printing: r[COL['Printing'] - 1] });
+          hist.push([now, full, r[COL['Set'] - 1], y.last, r[COL['Ungraded price'] - 1], id, day_(y.day)]);
+          if (up === '' || Math.abs(up) >= SMALLEST) log.push([now, full, r[COL['Set'] - 1], 'PSA 9', was, y.last, up, was ? up / was : '', day_(y.day), id]);
+        }
+      }
+      if (y) { b[2] = now; if (y.price != null) b[3] = y.price; }
+      block.push(b); pics.push([pic]); ids.push([r[COL['TCG ID'] - 1] || (x && x.tcg) || '']);
+    });
+    if (block.length) {
+      s.getRange(2, a + 1, block.length, 4).setValues(block);
+      s.getRange(2, COL['Picture'], pics.length, 1).setValues(pics);
+      s.getRange(2, COL['TCG ID'], ids.length, 1).setValues(ids);
+    }
+    append_(CHG, log);
+    append_(HIST, hist);
+  } finally { lock.releaseLock(); }
+  // A PSA 9 sold since our last look: get the actual sale.
+  var fresh = {}, any = false;
+  cards.forEach(function (c) {
+    var y = nine[c.id];
+    if (y && y.sold && y.sold > c.sold + 432e5 && y.sold > c.priced - 3 * 864e5) { fresh[c.id] = 1; any = true; }
+  });
+  var left = new Date(now.getFullYear(), now.getMonth() + 1, 0).getDate() - now.getDate() + 1;
+  var r = any && !out9 ? sync_(Math.floor((MONTHLY - 60 - used_()) / left), false, fresh) : { updated: moved };
+  try { SpreadsheetApp.flush(); logValue_(); backup_(''); } catch (e) { notes.push('Backup: ' + e.message); }
+  props.setProperty('LAST_DAILY', JSON.stringify({ t: +now, raw: Object.keys(dex).length, nine: Object.keys(nine).length, sales: r.updated, note: notes.join(' ') }));
+  return JSON.parse(props.getProperty('LAST_DAILY'));
+}
+
+function plain_(t) { return String(t || '').toLowerCase().normalize('NFD').replace(/[^a-z0-9]/g, ''); }
+function short_(n) { return String(n || '').toUpperCase().split('/')[0].replace(/^([A-Z]*)0+(?=\d)/, '$1'); }
+
+/* TCGplayer ungraded price and picture from TCGdex (no key). Only used when the set, number and name all match. */
+function tcgdex_(cards) {
+  function get(paths) {
+    return UrlFetchApp.fetchAll(paths.map(function (u) { return { url: DEX + u, muteHttpExceptions: true }; })).map(function (r) {
+      return r.getResponseCode() === 200 ? JSON.parse(r.getContentText()) : null;
+    });
+  }
+  var out = {}, sets = {}, want = {}, promos = ['mep', 'svp', 'swshp', 'smp', 'xyp'];
+  if (!cards.length) return out;
+  (get(['/sets'])[0] || []).forEach(function (x) { sets[plain_(x.name)] = x.id; });
+  if (!Object.keys(sets).length) throw new Error('no answer');
+  cards.forEach(function (c) {
+    var n = plain_(c.set), id = sets[n] || sets[n.replace(/^scarletviolet(?=.)/, '')] || sets[n.replace(/^swordshield(?=.)/, '')];
+    c.dex = n === 'promo' ? promos : id ? [id] : [];
+    c.dex.forEach(function (k) { want[k] = 1; });
+  });
+  var keys = Object.keys(want), details = {}, hits = [];
+  get(keys.map(function (k) { return '/sets/' + k; })).forEach(function (d, i) { details[keys[i]] = d; });
+  cards.forEach(function (c) {
+    out[c.id] = {};      // looked at, even with no match, so the next run moves on
+    c.dex.some(function (k) {
+      var hit = ((details[k] || {}).cards || []).filter(function (x) { return short_(x.localId) === short_(c.number) && plain_(x.name) === plain_(c.card); })[0];
+      if (hit) hits.push({ c: c, id: hit.id });
+      return hit;
+    });
+  });
+  for (var i = 0; i < hits.length; i += 25) {
+    var part = hits.slice(i, i + 25);
+    get(part.map(function (h) { return '/cards/' + encodeURIComponent(h.id); })).forEach(function (d, n) {
+      if (!d) return;
+      var c = part[n].c, t = (d.pricing || {}).tcgplayer || {}, first = /1st/i.test(c.printing);
+      var order = c.printing === 'Regular' || c.printing === 'Holo' ? ['normal', 'holofoil', 'unlimited', 'unlimited-holofoil'] : /^reverse holo$/i.test(c.printing) ? ['reverse-holofoil'] : first ? ['1st-edition', '1st-edition-holofoil'] : [];
+      if (c.printing === 'Holo') order.shift();
+      var v = order.map(function (k) { return t[k]; }).filter(function (x) { return x && x.marketPrice != null && (!c.tcg || !x.productId || String(x.productId) === c.tcg); })[0];
+      out[c.id] = { price: v ? v.marketPrice : null, tcg: v && v.productId ? String(v.productId) : '', image: d.image && !/shadowless|stamp|prize/i.test(c.printing) ? d.image + '/high.png' : '' };
+    });
+  }
+  return out;
+}
+
+/* PSA 9 from PokemonPriceTracker: 48 cards a day fit in its free plan. Valuable cards first. */
+function second_(cards) {
+  var k = PropertiesService.getScriptProperties().getProperty('SECOND_KEY'), out = {};
+  if (!k) return out;
+  var old = Date.now() - 2 * 864e5;
+  var list = cards.filter(function (c) { return c.tcg && (c.printing === 'Regular' || c.printing === 'Holo'); })
+    .sort(function (a, b) { return ((b.top && b.nine < old) - (a.top && a.nine < old)) || (a.nine - b.nine); }).slice(0, maxed_() ? 24 : 48);
+  for (var i = 0; i < list.length; i += 8) {
+    var part = list.slice(i, i + 8), stop = '';
+    UrlFetchApp.fetchAll(part.map(function (c) {
+      return { url: PPT + '/api/v2/cards?limit=1&includeEbay=true&tcgPlayerId=' + encodeURIComponent(c.tcg), muteHttpExceptions: true, headers: { Authorization: 'Bearer ' + k } };
+    })).forEach(function (res, n) {
+      var code = res.getResponseCode();
+      if (code === 404) { out[part[n].id] = {}; return; }
+      if (code !== 200) { stop = code === 401 ? 'the key was not accepted' : code === 429 ? 'today\'s free checks are used up' : 'no answer (' + code + ')'; return; }
+      var d = JSON.parse(res.getContentText()).data; if (Array.isArray(d)) d = d[0];
+      var e = (d || {}).ebay || {}, g = (e.salesByGrade || {}).psa9, h = (e.priceHistory || {}).psa9 || {}, last = Object.keys(h).sort().pop() || (g || {}).lastSaleDate, now = nine_(d || {}, 'psa9');
+      out[part[n].id] = g ? { price: (g.smartMarketPrice || {}).price != null ? g.smartMarketPrice.price : g.medianPrice, sold: last ? +new Date(String(last).slice(0, 10) + 'T12:00:00Z') : 0, last: now && now.last, day: now && now.date } : {};
+    });
+    if (stop) { if (Object.keys(out).length) break; throw new Error(stop); }
+  }
+  return out;
+}
+
+function mail_(r) {
+  function esc(t) { return String(t).replace(/[&<>"]/g, function (c) { return '&#' + c.charCodeAt(0) + ';'; }); }
+  function usd(v) { return '$' + Number(v).toFixed(2); }
+  var n = {}, h = '';
+  r.up.forEach(function (u) { n[u.card + u.set] = 1; });
+  n = Object.keys(n).length;
+  if (r.send.length) h += '<p><b>Now worth sending to PSA:</b> ' + r.send.map(function (x) { return esc(x.card) + ' (gains ' + usd(x.gain) + ' at PSA 9 after the fee)'; }).join(', ') + '</p>';
+  if (r.up.length) h += '<table cellpadding="6" style="border-collapse:collapse"><tr align="left"><th>Card</th><th>Price</th><th>Was</th><th>Now</th><th>Up</th></tr>' +
+    r.up.map(function (u) { return '<tr style="border-top:1px solid #ddd"><td>' + esc(u.card) + '<br><small>' + esc(u.set) + '</small></td><td>' + u.what + '</td><td>' + (u.from === null ? 'No sales' : usd(u.from)) + '</td><td><b>' + usd(u.to) + '</b></td><td>' + (u.from === null ? 'First sale' : '+' + usd(u.diff)) + '</td></tr>'; }).join('') + '</table>';
+  h += '<p>' + r.updated + ' cards checked, ' + r.down.length + (r.down.length === 1 ? ' price' : ' prices') + ' went down.' + (r.left ? ' ' + r.left + ' cards will be checked next time.' : '') + '</p>';
+  if (r.problem) h += '<p><b>The sync stopped early:</b> ' + esc(r.problem) + '</p>';
+  h += '<p><a href="' + SpreadsheetApp.getActive().getUrl() + '">Open the sheet</a>. Prices by <a href="https://www.pokeinvest.io">PokeInvest</a>, PokemonPriceTracker and TCGdex.</p>';
+  MailApp.sendEmail({
+    to: Session.getEffectiveUser().getEmail(),
+    subject: n ? n + (n === 1 ? ' Pokemon card went up' : ' Pokemon cards went up') : r.send.length ? 'A Pokemon card is now worth grading' : 'Pokemon price sync had a problem',
+    htmlBody: h
+  });
+}
+
+/* Pick this in the function list and press Run once. */
+function turnOnWeekly() {
+  if (fresh_()) return globalThis.turnOnWeekly();
+  setup();
+  turnOffWeekly();
+  ScriptApp.newTrigger('dailyCheck').timeBased().everyDays(1).atHour(6).inTimezone(Session.getScriptTimeZone()).create();
+  ScriptApp.newTrigger('weeklySync').timeBased().onWeekDay(ScriptApp.WeekDay.SUNDAY).atHour(7).inTimezone(Session.getScriptTimeZone()).create();
+  MailApp.getRemainingDailyQuota();
+  PropertiesService.getScriptProperties().setProperty('WEEKLY', '2');
+  return true;
+}
+
+function turnOffWeekly() {
+  ScriptApp.getProjectTriggers().forEach(function (t) { if (['weeklySync', 'dailyCheck'].indexOf(t.getHandlerFunction()) >= 0) ScriptApp.deleteTrigger(t); });
+  PropertiesService.getScriptProperties().setProperty('WEEKLY', '0');
+  return true;
+}
+
+/* The button in the app: valuable cards not checked in the last 12 hours, plus anything due. Keeps 60 lookups back for scanning. */
+function syncNow() { return sync_(MONTHLY - 60 - used_(), true); }
+
+function syncFromMenu() {
+  if (fresh_()) return globalThis.syncFromMenu();
+  var r = syncNow();
+  SpreadsheetApp.getActive().toast(r.updated + ' cards checked, ' + r.up.length + ' prices up, ' + r.down.length + ' down. ' + r.problem, 'Card Scanner');
+}
+
+/* Newest changes first, for the app. */
+function changes() {
+  var c = SpreadsheetApp.getActive().getSheetByName(CHG), n = c ? c.getLastRow() - 1 : 0, tz = Session.getScriptTimeZone();
+  if (n < 1) return [];
+  var take = Math.min(n, 200);
+  return c.getRange(n + 2 - take, 1, take, CHGHEAD.length).getValues().reverse().map(function (r) {
+    return { on: r[0] instanceof Date ? Utilities.formatDate(r[0], tz, 'MMM d, yyyy') : '', card: String(r[1]), set: String(r[2]), what: String(r[3]),
+      from: r[4] === '' ? null : Number(r[4]), to: Number(r[5]), diff: r[6] === '' ? null : Number(r[6]) };
+  });
+}
+
+/* ---------- the phone page ---------- */
+
+var PAGE = `<!DOCTYPE html>
+<html lang="en"><head>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Rubik:wght@400;500;700;800&display=swap" rel="stylesheet">
+<style>
+:root{color-scheme:light;--ink:#1d2b53;--soft:#5b6687;--line:#dde2ef;--sun:#ffd23f;--red:#e5383b;--go:#137a3a}
+*{box-sizing:border-box;min-width:0}
+[hidden]{display:none!important}
+body{margin:0;background:#fff;color:var(--ink);font:16px/1.5 Rubik,system-ui,sans-serif}
+button,input,select{font:inherit;color:inherit}
+button{cursor:pointer;border:0;border-radius:14px;min-height:48px;padding:0 18px;font-weight:700;background:#eef1f8}
+button:focus-visible,input:focus-visible,select:focus-visible,a:focus-visible{outline:3px solid var(--red);outline-offset:2px}
+button:disabled{opacity:.5}
+input,select{width:100%;min-height:48px;border:2px solid var(--line);border-radius:12px;padding:0 12px;background:#fff;font-size:16px}
+nav{display:flex;background:var(--ink);position:sticky;top:0;z-index:5}
+nav button{flex:1;padding:0 4px;background:none;color:#c6cee6;border-radius:0;min-height:54px}
+nav button[aria-current=page]{color:var(--ink);background:var(--sun)}
+main{max-width:980px;margin:auto;padding:16px 16px 96px}
+h1{font-size:30px;line-height:1.1;margin:8px 0 6px;font-weight:800}
+h2{font-size:21px;margin:26px 0 8px}
+p{margin:0 0 12px}.soft{color:var(--soft)}small{font-size:14px;color:var(--soft)}
+.shoot{width:100%;min-height:38vh;border-radius:24px;background:var(--sun);font-size:26px;font-weight:800;display:grid;place-content:center;justify-items:center;gap:12px}
+.shoot svg{width:84px}
+.shoot.drag{outline:4px dashed var(--red)}
+.row{display:flex;gap:10px;margin-top:12px}.row>input{flex:1}
+.toggle{display:flex;align-items:center;gap:10px;margin-top:14px;min-height:44px}.toggle input{width:24px;min-height:24px;accent-color:var(--red)}
+.res{position:relative}.res h1{margin-top:0;padding-top:6px}.res .note,.res .big,.res .chips,.res .say,.res b{clear:left}
+.pic{float:left;width:92px;margin:0 14px 12px 0;aspect-ratio:63/88;object-fit:contain;border-radius:8px}
+.big{background:var(--sun);border-radius:18px;padding:14px 18px}
+.big b{display:block;font-size:44px;line-height:1.05;font-weight:800}
+.two{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-top:10px}
+.two>div{background:#eef1f8;border-radius:16px;padding:12px 14px}.two b{display:block;font-size:24px;line-height:1.15}
+.say{font-weight:700;font-size:18px;margin:14px 0}
+.chips{display:flex;flex-wrap:wrap;gap:8px;margin:8px 0 14px}
+.chips button{font-weight:500;background:#fff;border:2px solid var(--line);min-height:44px;padding:4px 14px;text-align:left}
+.chips button[aria-pressed=true]{border-color:var(--ink);background:var(--ink);color:#fff}
+.ask{display:grid;grid-template-columns:2fr 1fr;gap:10px;position:sticky;bottom:0;background:#fff;padding:12px 0}
+.ask button{min-height:60px;font-size:18px}.yes{background:var(--red);color:#fff}
+.note{background:#fff3c9;border-radius:12px;padding:10px 14px;margin:0 0 12px}
+.err{background:#fde3e3}
+.alt{display:flex;gap:12px;align-items:center;width:100%;text-align:left;background:none;border-radius:0;border-top:1px solid var(--line);padding:10px 0;font-weight:500}
+.alt img,.it img{width:44px;aspect-ratio:63/88;object-fit:contain;border-radius:4px;background:#eef1f8;flex:none}
+.alt span{flex:1}
+.nums{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px;margin:12px 0}
+.nums div{background:#eef1f8;border-radius:16px;padding:12px 14px}.nums b{display:block;font-size:26px;line-height:1.15}
+.nums div:last-child{background:var(--sun)}
+.bar{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin:14px 0 4px}
+.it{display:grid;grid-template-columns:44px 1fr auto;gap:12px;padding:12px 0;border-top:1px solid var(--line);align-items:start}
+.it .v{text-align:right;white-space:nowrap}.it .v b{display:block;font-size:18px}
+.it .act{grid-column:2/4;display:flex;gap:8px}.it .act select{min-height:44px}.it .act button{flex:none;min-height:44px;font-weight:500}
+.it .act select{flex:1;max-width:260px;padding:0 6px}.it .act button{padding:0 12px}.log{grid-column:1/4;background:#eef1f8;border-radius:12px;padding:8px 12px}.log table{width:100%;border-collapse:collapse;font-size:15px}.log th{text-align:left;font-size:14px;font-weight:500;color:var(--soft)}.log td{padding:6px 6px 6px 0;vertical-align:top;border-top:1px solid var(--line)}
+.hit{display:grid;grid-template-columns:1fr auto;gap:2px 12px;width:100%;text-align:left;background:var(--sun);padding:12px 16px;margin-bottom:8px;font-weight:500}.hit b{font-size:19px}.hit>:nth-child(even){text-align:right}.done{display:flex;align-items:center;gap:10px;border-top:1px solid var(--line);padding:6px 0}.done span{flex:1}.done button{min-height:44px;font-weight:500}
+.pilebar{display:flex;align-items:center;gap:10px;font-weight:700;margin-bottom:12px}.pilebar select{flex:1}
+.selrow{display:flex;align-items:center;justify-content:space-between;gap:10px;margin:12px 0}.selrow p{margin:0}.selrow button{min-height:44px;flex:none}[aria-pressed=true]#sel{background:var(--ink);color:#fff}
+#selbar{position:sticky;top:54px;z-index:4;background:var(--sun);border-radius:14px;padding:10px;display:grid;grid-template-columns:1fr 1fr;gap:8px;align-items:center;margin-bottom:8px}#selbar button{min-height:44px;background:#fff;padding:0 8px}
+.it label.tick{display:grid;place-items:center;width:44px;min-height:62px}.tick input{width:26px;min-height:26px;accent-color:var(--red)}
+.prow{display:grid;grid-template-columns:1fr auto;gap:4px 12px;border-top:1px solid var(--line);padding:12px 0;align-items:center}.prow button{min-height:44px;font-weight:500}.prow small{font-weight:400}.prow .open{background:none;text-align:left;padding:0;font-weight:700;font-size:18px}
+.sbar{height:12px;background:#eef1f8;border-radius:6px;overflow:hidden;grid-column:1/3}.sbar i{display:block;height:100%;background:var(--sun)}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(92px,1fr));gap:12px;margin-top:12px}.grid div{font-size:14px;line-height:1.25}.grid img{width:100%;aspect-ratio:63/88;border-radius:6px;background:#eef1f8;object-fit:contain;display:block;margin-bottom:4px}.grid .no img{opacity:.35;filter:grayscale(1)}
+#chartbox{background:#eef1f8;border-radius:14px;padding:0 14px;margin:0 0 12px}#chartbox summary{min-height:48px;padding-top:11px;font-weight:700;cursor:pointer}#chart svg{display:block;width:100%;height:220px;touch-action:pan-y}#chart p{min-height:3em;margin:0 0 10px;font-size:15px}
+.psac{border-top:1px solid var(--line);padding:12px 0}.psac .row{margin-top:8px}.psac .row select,.psac .row input{min-height:44px;padding:0 8px}.psac .row select{width:112px;flex:none}.psac .row button{min-height:44px;flex:none;padding:0 14px}
+#moved{background:#c9efd2;border-radius:14px;padding:0 14px;margin:0 0 12px}#moved summary{min-height:48px;padding-top:11px;font-weight:700;cursor:pointer}#moved table{width:100%;border-collapse:collapse;margin-bottom:10px;font-size:15px}#moved td{border-top:1px solid #a5d8b3;padding:7px 8px 7px 0;vertical-align:top}#moved td:last-child{text-align:right;padding-right:0;white-space:nowrap}#moved small{color:#33583f}
+.tag{display:inline-block;border-radius:8px;padding:1px 8px;font-size:14px;font-weight:700;background:#eef1f8}
+.Send{background:#c9efd2;color:#0b5a26}.Closer,.Check{background:#ffe7a8;color:#6b4700}
+.spin{width:44px;height:44px;border:5px solid var(--line);border-top-color:var(--red);border-radius:50%;animation:s 1s linear infinite;margin:30px auto 14px}
+@keyframes s{to{transform:rotate(1turn)}}
+#toast{position:sticky;top:62px;margin:8px auto 0;width:calc(100% - 32px);max-width:460px;background:var(--ink);color:#fff;border-radius:14px;padding:8px 8px 8px 16px;display:flex;align-items:center;gap:10px;z-index:9;min-height:56px}
+#toast span{flex:1}#toast button{background:var(--sun);color:var(--ink);min-height:44px}
+.link{display:inline-flex;align-items:center;min-height:48px;padding:0 18px;border-radius:14px;background:var(--ink);color:#fff;font-weight:700;text-decoration:none;margin:0 8px 8px 0}
+a{color:var(--ink)}
+@media(min-width:760px){#selbar{grid-template-columns:auto auto 1fr 1fr}.res{padding-left:324px;min-height:430px}.pic{position:absolute;left:0;top:0;width:300px}.shoot{min-height:46vh}}
+@media(prefers-reduced-motion:reduce){*{animation:none!important}}
+#pgbox{position:relative;margin:10px 0;touch-action:pan-y;user-select:none;-webkit-user-select:none}#pgbox canvas{display:block;width:100%;border-radius:10px}#pgbox svg{position:absolute;inset:0;width:100%;height:100%;overflow:visible}
+#pgbox polygon{fill:transparent;stroke:#ffd23f;stroke-width:3;vector-effect:non-scaling-stroke;cursor:pointer}#pgbox polygon.off{fill:rgba(29,43,83,.78)}
+#pgbox button{position:absolute;width:48px;height:48px;min-height:0;padding:0;margin:-24px 0 0 -24px;border-radius:50%;background:rgba(229,56,59,.45);border:4px solid #fff;box-shadow:0 0 0 2px var(--red);touch-action:none}
+.pk{display:grid;grid-template-columns:28px 64px 1fr auto;gap:10px;padding:12px 0;border-top:1px solid var(--line);align-items:start}.pk>input{width:26px;min-height:26px;height:26px;margin-top:4px;accent-color:var(--red)}.pk>img{width:64px;border-radius:6px}.pk .v{text-align:right;white-space:nowrap}.pk .v b{display:block;font-size:18px}.pk .fix{grid-column:1/-1}.pk .fix>button{min-height:44px}.pk .chips{margin:0 0 8px}.pk.doubt{background:#fff8e0}.pk p{margin:4px 0 0}
+</style></head><body>
+<nav><button data-tab="scan" aria-current="page">Scan</button><button data-tab="cards">Cards</button><button data-tab="piles">Piles</button><button data-tab="setlist">Sets</button><button data-tab="psa">PSA</button><button data-tab="more">More</button></nav>
+<div id="toast" role="status" hidden><span></span><button>Undo</button></div>
+<main>
+<section id="scan">
+  <div id="needkey" class="note" hidden>Prices need a free key first. <button id="gokey">Set it up</button></div>
+  <label class="pilebar">Adding to <select id="pile" aria-label="Pile for new cards"></select></label>
+  <p id="tally" class="soft" style="font-weight:700;color:var(--ink)" aria-live="polite"></p>
+  <div id="home">
+    <h1>Scan a card</h1>
+    <p class="soft">One card, flat, filling the frame.</p>
+    <button class="shoot" id="shoot"><svg viewBox="0 0 64 52" fill="none" stroke="#1d2b53" stroke-width="5" stroke-linejoin="round" aria-hidden="true"><path d="M4 12h14l5-8h18l5 8h14v36H4z"/><circle cx="32" cy="29" r="10"/></svg>Take photo</button>
+    <button id="album" style="width:100%;margin-top:12px;background:var(--ink);color:#fff">Scan an album page</button>
+    <form class="row" id="search"><input id="q" placeholder="Or type: umbreon vmax 215" aria-label="Search by name and number" enterkeyhint="search"><button>Find</button></form>
+    <button id="bynum" style="width:100%;margin-top:12px;background:var(--ink);color:#fff">Add many by card number</button>
+    <label class="toggle"><input type="checkbox" id="keep" checked> Open the camera again after each card</label>
+  </div>
+  <div id="work" aria-live="polite"></div>
+  <div id="page" hidden></div>
+  <div id="bulk" hidden>
+    <div id="pickset"><h1>Which set?</h1>
+      <p class="soft">Sort the cards by set first. Loading a set uses one lookup for every 10 cards in it. After that, adding its cards is free for 35 days.</p>
+      <form class="row" id="fset"><input id="sq" placeholder="Set name, like destined rivals" aria-label="Set name" enterkeyhint="search"><button>Find</button></form>
+      <div id="sets"></div><p style="margin-top:16px"><button data-back>Back to photo scanning</button></p></div>
+    <div id="typing" hidden><h1 id="setname"></h1><p class="soft" id="setinfo"></p>
+      <form class="row" id="fnum"><input id="num" inputmode="numeric" autocomplete="off" placeholder="Card number" aria-label="Card number" style="font-size:26px;min-height:62px"><button type="button" id="abc" aria-pressed="false">ABC</button></form>
+      <label style="display:flex;align-items:center;gap:10px;margin-top:10px">How many copies <input id="qty" type="number" inputmode="numeric" min="1" max="50" value="1" style="width:90px"></label>
+      <div id="match" style="margin-top:12px"></div>
+      <p id="qstate" class="soft" aria-live="polite" style="margin-top:14px"></p><div id="added"></div>
+      <p style="margin-top:16px"><button data-sets>Change set</button> <button data-back>Done</button></p></div>
+  </div>
+</section>
+<section id="cards" hidden>
+  <h1>Collection</h1>
+  <div id="nums" class="nums"></div>
+  <details id="moved" hidden><summary></summary><div></div></details>
+  <details id="chartbox" hidden><summary>Value over time</summary><div id="chart"></div></details>
+  <input id="filter" placeholder="Search by name or set" aria-label="Search">
+  <div class="bar"><select id="value" aria-label="Value"><option value="">Any value</option><option value="psa9:0:20">PSA 9 under $20</option><option value="psa9:20:50">PSA 9 $20-$50</option><option value="psa9:50:1e9">PSA 9 $50 and up</option><option value="raw:0:5">Raw under $5</option><option value="raw:5:20">Raw $5-$20</option><option value="raw:20:1e9">Raw $20 and up</option></select><select id="show" aria-label="Show"><option value="own">Cards we have</option><option value="dup">Duplicates</option><option value="t:15">Top 15 to grade</option><option value="t:50">Top 50 to grade</option><option value="v:Send">Worth sending</option><option value="v:Closer look">Closer look</option><option>To grade</option><option>At PSA</option><option>Graded</option><option>Sold</option><option>Given away</option><option value="all">Everything</option></select><select id="inpile" aria-label="Pile"></select><select id="sort" aria-label="Sort"><option value="psa9">By PSA 9 price</option><option value="raw">By ungraded price</option><option value="gain">Best to grade</option><option value="new">Newest scan</option><option value="card">Name</option></select></div>
+  <div id="top" class="note" hidden style="margin-top:12px"><b id="topsum"></b><p id="topnote" style="margin:4px 0 8px"></p><div class="chips" style="margin:0"><button data-fee="39.99">Value, $39.99 each</button><button data-fee="31.99">Bulk, $31.99 each</button></div></div>
+  <div class="selrow"><p id="shown" class="soft" aria-live="polite"></p><button id="sel" aria-pressed="false">Select</button></div>
+  <div id="selbar" hidden><b id="seln"></b><button id="selall">Select all shown</button><select id="movepile" aria-label="Move to pile"></select><select id="movestat" aria-label="Change status"></select></div>
+  <div id="list"></div>
+</section>
+<section id="piles" hidden>
+  <h1>Piles</h1>
+  <p class="soft">Tap a pile to see its cards. To move cards, open Cards, tap Select, tick them, then choose the pile.</p>
+  <div id="pilelist"></div>
+  <form class="row" id="newpile"><input id="pname" placeholder="New pile, like Binder 2" aria-label="New pile name" maxlength="40"><button>Add</button></form>
+  <p id="pilemsg" class="soft" aria-live="polite" style="margin-top:10px"></p>
+</section>
+<section id="setlist" hidden>
+  <div id="setsall"><h1>Sets</h1><div id="setrows"></div></div>
+  <div id="setone" hidden></div>
+</section>
+<section id="psa" hidden>
+  <h1>PSA orders</h1>
+  <div id="psanums" class="nums"></div>
+  <div id="psalist"></div>
+</section>
+<section id="more" hidden>
+  <h1>More</h1>
+  <h2>Excel</h2>
+  <p>Every scan is saved to your Google Sheet. Download it as an Excel file any time.</p>
+  <a class="link" id="xlsx" target="_blank" rel="noopener">Download Excel file</a><a class="link" id="sheet" target="_blank" rel="noopener">Open the sheet</a>
+  <h2>Backup</h2>
+  <p id="bkstate"></p>
+  <button id="bk">Back up now</button>
+  <h2>Price sync</h2>
+  <p id="weekly"></p>
+  <button id="refresh">Sync prices now</button> <button id="week"></button> <p id="refreshed" class="soft" style="margin-top:10px" aria-live="polite"></p>
+  <h2>Price key</h2>
+  <p id="keystate"></p>
+  <form id="fkey"><label for="mail">Your email</label><div class="row" style="margin-top:4px"><input id="mail" type="email" required><button>Get free key</button></div><small>Your email goes to PokeInvest, which issues the key.</small></form>
+  <form id="fpaste" style="margin-top:14px"><label for="paste">Already have a key?</label><div class="row" style="margin-top:4px"><input id="paste" type="password" autocomplete="off" required><button>Save</button></div></form>
+  <h2>Second PSA 9 source</h2>
+  <p id="secondstate"></p>
+  <form id="fsecond"><label for="k2">PokemonPriceTracker key</label><div class="row" style="margin-top:4px"><input id="k2" type="password" autocomplete="off" required><button>Save</button></div></form>
+  <p id="keymsg" class="soft" aria-live="polite" style="margin-top:10px"></p>
+  <h2>App version</h2>
+  <p id="ver"></p>
+  <button id="upd">Check for an update</button>
+  <p style="margin-top:30px"><small>Prices by <a href="https://www.pokeinvest.io" target="_blank" rel="noopener">PokeInvest</a>, <a href="https://www.pokemonpricetracker.com" target="_blank" rel="noopener">PokemonPriceTracker</a> and <a href="https://tcgdex.dev" target="_blank" rel="noopener">TCGdex</a>.</small></p>
+</section>
+</main>
+<input type="file" id="cam" accept="image/*" capture="environment" hidden>
+<input type="file" id="cam2" accept="image/*" capture="environment" hidden>
+
+<script>
+{
+const $ = id => document.getElementById(id);
+const CONDS = ['Near Mint','Lightly Played','Moderately Played','Heavily Played'];
+const STATES = ['In collection','To grade','At PSA','Graded','Sold','Given away'];
+const gone = c => c.status === 'Sold' || c.status === 'Given away';
+let cfg = {settings:{min:20,fees:[[0,39.99]]}, used:0, hasKey:true}, cur = null, cards = [], seq = 0;
+const esc = s => String(s == null ? '' : s).replace(/[&<>"']/g, c => '&#' + c.charCodeAt(0) + ';');
+const usd = v => v == null || v === '' ? 'No sales' : (v < 0 ? '-' : '') + '$' + Math.abs(v).toLocaleString('en-US', {minimumFractionDigits:2, maximumFractionDigits:2});
+const day = s => { const p = String(s || '').split('-'); return p.length < 3 ? '' : new Date(+p[0], p[1] - 1, +p[2]).toLocaleDateString('en-US', {month:'short', day:'numeric', year:'numeric'}); };
+const pic = u => /^https:/.test(u || '') ? '<img alt="" loading="lazy" src="' + esc(u) + '">' : '<img alt="">';
+const run = (fn, ...a) => new Promise((ok, no) => google.script.run.withSuccessHandler(ok).withFailureHandler(e => no(new Error(String(e.message || e).replace(/^(Error|Exception): /, ''))))['api'](fn, a));
+
+function tab(name) {
+  ['scan','cards','piles','setlist','psa','more'].forEach(t => $(t).hidden = t !== name);
+  document.querySelectorAll('nav button').forEach(b => b.dataset.tab === name ? b.setAttribute('aria-current', 'page') : b.removeAttribute('aria-current'));
+  if (name === 'cards') loadCards();
+  if (name === 'piles') loadPiles();
+  if (name === 'setlist') loadSets();
+  if (name === 'psa') loadPsa();
+  if (name === 'more') more();
+  if (picking) { picking = false; picked.clear(); selState(); }
+  scrollTo(0, 0);
+}
+document.querySelector('nav').onclick = e => { const t = e.target.dataset.tab; if (t) tab(t); };
+
+/* ---- piles ---- */
+let piles = [], extra = [], pileNow = '';
+try { pileNow = localStorage.getItem('pile') || ''; extra = JSON.parse(localStorage.getItem('morepiles') || '[]'); } catch (e) {}
+const STARTERS = ['Binder 1', 'Sleeved', 'For PSA'];
+const pileNames = () => { const a = piles.map(x => x.name).filter(Boolean).concat(extra, pileNow ? [pileNow] : [], piles.some(x => x.name) || extra.length ? [] : STARTERS); return a.filter((x, i) => a.indexOf(x) === i).sort((x, y) => x.localeCompare(y, undefined, {numeric:true})); };
+const opt = (v, t, on) => '<option value="' + esc(v) + '"' + (on ? ' selected' : '') + '>' + esc(t) + '</option>';
+function keepPiles() { try { localStorage.setItem('pile', pileNow); localStorage.setItem('morepiles', JSON.stringify(extra)); } catch (e) {} }
+function addPile(t) { t = String(t || '').replace(/  +/g, ' ').replace(/^[=+@-]+/, '').trim().slice(0, 40); if (t && pileNames().indexOf(t) < 0) extra.push(t); return t; }
+function fillPiles() {
+  const n = pileNames(), was = $('inpile').value;
+  $('pile').innerHTML = opt('', 'No pile', !pileNow) + n.map(x => opt(x, x, x === pileNow)).join('') + opt('+', 'New pile...');
+  $('inpile').innerHTML = opt('*', 'All piles') + opt('', 'No pile') + n.map(x => opt(x, x)).join('');
+  $('inpile').value = was === '' && $('inpile').dataset.set ? '' : n.indexOf(was) >= 0 ? was : '*';
+  $('movepile').innerHTML = opt('*', 'Move to pile...', true) + n.map(x => opt(x, x)).join('') + opt('', 'No pile') + opt('+', 'New pile...');
+  $('movestat').innerHTML = opt('', 'Set status...', true) + STATES.map(x => opt(x, x)).join('');
+}
+$('pile').onchange = () => { if ($('pile').value === '+') { fillPiles(); tab('piles'); $('pilemsg').textContent = 'Name the new pile below. New cards will go into it.'; $('pname').focus(); return; } pileNow = $('pile').value; keepPiles(); };
+$('newpile').onsubmit = e => { e.preventDefault(); const t = addPile($('pname').value); if (!t) return; pileNow = t; $('pname').value = ''; keepPiles(); fillPiles(); drawPiles(); $('pilemsg').textContent = 'New cards now go into ' + t + '.'; };
+function drawPiles() {
+  const all = pileNames().map(n => piles.find(x => x.name === n) || {name:n, n:0, raw:0, nine:0}), none = piles.find(x => !x.name);
+  $('pilelist').innerHTML = all.concat(none ? [none] : []).map(x => '<div class="prow" data-p="' + esc(x.name) + '"><button class="open" data-open>' + esc(x.name || 'No pile') + (x.name && x.name === pileNow ? ' <span class="tag">adding here</span>' : '') + '<br><small>' + x.n + (x.n === 1 ? ' card, ' : ' cards, ') + usd(x.raw) + ' ungraded, ' + usd(x.nine) + ' at PSA 9</small></button>' + (x.name ? '<button data-ren>Rename</button>' : '') + '</div>').join('');
+}
+function loadPiles() { drawPiles(); run('start').then(c => { cfg = c; piles = c.piles; fillPiles(); drawPiles(); }).catch(e => { $('pilemsg').textContent = e.message; }); }
+$('pilelist').onclick = e => {
+  const r = e.target.closest('.prow'); if (!r) return; const n = r.dataset.p;
+  if (e.target.closest('[data-open]')) { $('inpile').dataset.set = 1; $('inpile').value = n; ['filter','value'].forEach(k => $(k).value = ''); $('show').value = 'own'; tab('cards'); return; }
+  if (e.target.closest('[data-ren]')) { r.innerHTML = '<form class="row" style="grid-column:1/3;margin:0"><input value="' + esc(n) + '" maxlength="40" aria-label="New name"><button>Save</button></form><small style="grid-column:1/3">Use the name of another pile to merge the two.</small>'; r.querySelector('input').focus(); }
+};
+$('pilelist').onsubmit = e => {
+  e.preventDefault(); const from = e.target.closest('.prow').dataset.p, to = e.target.querySelector('input').value.trim(); if (!to || to === from) return drawPiles();
+  $('pilemsg').textContent = 'Renaming...'; extra = extra.filter(x => x !== from);
+  run('renamePile', from, to).then(l => { piles = l; addPile(to); if (pileNow === from) pileNow = to; cards.forEach(c => { if (c.pile === from) c.pile = to; }); keepPiles(); fillPiles(); drawPiles(); $('pilemsg').textContent = 'Saved.'; }).catch(x => { $('pilemsg').textContent = x.message; });
+};
+
+function boot() {
+  return run('start').then(c => {
+    cfg = c; piles = c.piles || []; fillPiles(); showCounts(); $('needkey').hidden = c.hasKey;
+    $('sheet').href = c.sheetUrl;
+    $('xlsx').href = 'https://docs.google.com/spreadsheets/d/' + c.sheetId + '/export?format=xlsx';
+    more();
+  }).catch(e => fail(e));
+}
+function more() {
+  $('ver').textContent = 'Version ' + (cfg.version || '') + '. New versions load by themselves when you open the app.';
+  $('weekly').textContent = cfg.weekly ? (cfg.daily ? 'Last daily check ' + cfg.daily.on + ': ' + cfg.daily.raw + ' ungraded prices, ' + cfg.daily.nine + ' PSA 9 prices, ' + cfg.daily.sales + ' new sales found.' + (cfg.daily.note ? ' Problem: ' + cfg.daily.note + '.' : '') + ' ' : '') + 'Every Sunday morning the app checks cards worth $20 or more as a PSA 9. Cheaper cards are checked once a month. New prices are saved with the date, and you get an email if something went up.' + (cfg.lastSync ? ' Last run: ' + cfg.lastSync + '.' : '') : 'The automatic checks are off, or need turning on again after an update.';
+  $('bkstate').textContent = (cfg.backup ? 'Last backup: ' + cfg.backup.n + ' cards on ' + cfg.backup.on + '. ' : 'No backup yet. ') + 'A copy is saved to your Google Drive every morning, and the last 10 are kept.';
+  $('secondstate').innerHTML = cfg.hasSecond ? 'Connected. It checks up to 48 cards a day for new PSA 9 sales.' : 'Free, and it checks up to 48 cards a day for new PSA 9 sales. Make an account at <a href="https://www.pokemonpricetracker.com/api" target="_blank" rel="noopener">pokemonpricetracker.com</a>, copy the API key and paste it here.';
+  $('week').textContent = cfg.weekly ? 'Turn off automatic checks' : 'Turn on automatic checks';
+  $('keystate').textContent = cfg.hasKey && cfg.out ? 'PokeInvest is used up until the 1st. New cards are priced from the other free sources for now, then checked again.' : cfg.hasKey ? 'Key saved. About ' + cfg.used + ' of 500 free lookups used this month. A photo scan takes 1 or 2. Adding by number is free once the set is loaded.' : 'No key yet. The free one covers 500 lookups a month.'; }
+
+$('upd').onclick = () => { $('ver').textContent = 'Checking...'; run('checkUpdate').then(d => { $('ver').textContent = d.latest > d.now ? 'Version ' + d.latest + ' is ready. Close the app and open it again.' : 'Version ' + d.now + ' is the newest.'; }).catch(e => { $('ver').textContent = e.message; }); };
+
+/* ---- scanning ---- */
+function home() { cur = null; seq++; $('work').innerHTML = ''; $('home').hidden = false; }
+function busy(t) { $('home').hidden = true; $('work').innerHTML = '<div class="spin"></div><p style="text-align:center">' + esc(t) + '</p>'; }
+function fail(e) {
+  $('home').hidden = false; $('work').innerHTML = '<p class="note err" style="margin-top:14px">' + esc(e.message) + '</p>';
+}
+$('shoot').onclick = () => $('cam').click();
+$('gokey').onclick = () => tab('more');
+$('cam').onchange = e => { const f = e.target.files[0]; e.target.value = ''; if (f) photo(f); };
+$('shoot').ondragover = e => { e.preventDefault(); $('shoot').classList.add('drag'); };
+$('shoot').ondragleave = () => $('shoot').classList.remove('drag');
+$('shoot').ondrop = e => { e.preventDefault(); $('shoot').classList.remove('drag'); if (e.dataTransfer.files[0]) photo(e.dataTransfer.files[0]); };
+
+function shrink(file) {
+  return new Promise((ok, no) => {
+    const u = URL.createObjectURL(file), i = new Image();
+    i.onerror = () => { URL.revokeObjectURL(u); no(new Error('That file is not a photo this browser can open.')); };
+    i.onload = () => {
+      const k = Math.min(1, 1280 / Math.max(i.naturalWidth, i.naturalHeight)), c = document.createElement('canvas');
+      c.width = Math.round(i.naturalWidth * k); c.height = Math.round(i.naturalHeight * k);
+      const g = c.getContext('2d'); g.fillStyle = '#fff'; g.fillRect(0, 0, c.width, c.height); g.drawImage(i, 0, 0, c.width, c.height);
+      URL.revokeObjectURL(u); ok(c.toDataURL('image/jpeg', .86).split(',')[1]);
+    };
+    i.src = u;
+  });
+}
+function photo(file) {
+  tab('scan'); $('page').hidden = true; $('page').innerHTML = ''; pg = null; busy('Reading the card and pulling sales...');
+  const me = ++seq;
+  shrink(file).then(b => run('scan', b)).then(r => {
+    if (me !== seq) return;
+    if (!r.found) throw new Error('No card found in that photo. Fill the frame with one card and try again.');
+    cur = {pick:(r.printings.length && !r.common) || r.unsure ? null : r.printings[0] || r.best, common:r.common, printings:r.printings, others:r.others, unsure:r.unsure, best:r.best, slab:r.slab, prices:r.prices, priceError:r.priceError, owned:r.owned, cond:CONDS[0], status:r.slab ? 'Graded' : STATES[0]};
+    draw();
+  }).catch(e => { if (me === seq) fail(e); });
+}
+$('search').onsubmit = e => { e.preventDefault(); const q = $('q').value.trim(); if (q) lookup(q); };
+function lookup(q) {
+  busy('Searching...'); const me = ++seq;
+  run('find', q).then(l => {
+    if (me !== seq) return;
+    if (!l.length) throw new Error('Nothing matched. Try the name plus the number printed on the card.');
+    cur = {pick:null, printings:[], others:l, best:null, slab:'', owned:{}, cond:CONDS[0], status:STATES[0], searched:true};
+    draw();
+  }).catch(e => { if (me === seq) fail(e); });
+}
+const about = c => ({card:c.card, set:c.set, number:c.number, printing:c.printing});
+function choose(c) {
+  cur.pick = c; cur.prices = null; cur.priceError = ''; cur.unsure = false; draw();
+  const mine = cur;
+  run('price', c.id, about(c)).then(r => { if (cur === mine && cur.pick === c) { cur.prices = r.prices; cur.owned[c.id] = r.owned; draw(); } })
+    .catch(e => { if (cur === mine && cur.pick === c) { cur.priceError = e.message; draw(); } });
+}
+function verdict(p) {
+  if (cur.slab) return 'Already graded: ' + cur.slab + '.';
+  if (!p.psa9 && p.later) return 'The PSA 9 price has not been checked yet. It will be filled in later.';
+  if (!p.psa9) return 'No PSA 9 sales on record, so there is nothing to compare.';
+  const raw = p.raw && p.raw.by[cur.cond]; if (raw == null) return 'No ungraded sales on record, so there is nothing to compare.';
+  let fee = 0; cfg.settings.fees.forEach(f => { if (p.psa9.last >= f[0]) fee = f[1]; });
+  const g = p.psa9.last - raw - fee, t = p.psa9.typical - raw - fee, m = cfg.settings.min;
+  if (g >= m !== t >= m) return 'Check the price: the last sale and the typical PSA 9 price (' + usd(p.psa9.typical) + ') point different ways.';
+  const ten = p.psa10 && p.psa10.last; let f10 = 0; cfg.settings.fees.forEach(f => { if (ten >= f[0]) f10 = f[1]; });
+  if (g < m && ten && g >= -cfg.settings.lose && ten - raw - f10 >= cfg.settings.gain10) return 'Closer look: a PSA 9 ' + (g < 0 ? 'loses ' + usd(-g) : 'gains ' + usd(g)) + ' after the fee, but a PSA 10 gains ' + usd(ten - raw - f10) + '.';
+  return g >= m ? 'Worth sending: a PSA 9 gains ' + usd(g) + ' after the ' + usd(fee) + ' fee.'
+    : g >= 0 ? 'Keep it raw: a PSA 9 gains only ' + usd(g) + ' after the ' + usd(fee) + ' fee.'
+    : 'Keep it raw: a PSA 9 loses ' + usd(-g) + ' after the ' + usd(fee) + ' fee.';
+}
+const altRow = (c, k) => '<button class="alt" data-' + k + '="' + esc(c.id) + '">' + (cur.searched ? '' : pic(c.image)) + '<span>' + esc(c.card) + (c.printing === 'Regular' ? '' : ' (' + esc(c.printing) + ')') + '<br><small>' + esc(c.set) + ' #' + esc(c.number) + '</small></span><b>' + usd(c.raw) + '</b></button>';
+function draw() {
+  const c = cur, w = $('work'); $('home').hidden = true;
+  if (c.searched && !c.pick) {
+    w.innerHTML = '<h1>Which one?</h1><p class="soft">Ungraded prices shown.</p>' + c.others.map(x => altRow(x, 'alt')).join('') + '<p style="margin-top:16px"><button data-no>Cancel</button></p>'; return;
+  }
+  if (c.unsure && !c.pick) {
+    w.innerHTML = '<h1>Not sure about this one</h1><p class="soft">Pick the right card, or search for it.</p>' + [c.best].concat(c.printings.slice(1), c.others).map(x => altRow(x, 'alt')).join('') + finder() + '<p style="margin-top:16px"><button data-no>Skip this card</button></p>'; return;
+  }
+  const b = c.pick || c.best, p = c.prices, n = c.pick && c.owned[c.pick.id];
+  let h = '<div class="res">' + (b.image ? '<img class="pic" alt="" src="' + esc(b.image) + '">' : '') + '<div><h1>' + esc(b.card) + '</h1><p class="soft">' + esc(b.set) + ' #' + esc(b.number) + (c.pick && b.printing !== 'Regular' ? ', ' + esc(b.printing) : '') + '</p>';
+  if (n) h += '<p class="note">Already in the collection: ' + n + (n > 1 ? ' copies.' : ' copy.') + '</p>';
+  if (c.printings.length) h += '<b id="which">' + (c.common && c.pick === c.printings[0] ? 'Regular is picked. Tap the other one if yours has a stamp.' : 'Which printing is it?') + '</b><div class="chips">' + c.printings.map(x => '<button data-print="' + esc(x.id) + '" aria-pressed="' + (c.pick === x) + '">' + esc(x.printing) + '<br><small style="color:inherit">' + usd(x.raw) + ' ungraded</small></button>').join('') + '</div>';
+  if (c.pick && c.priceError) h += '<p class="note err">' + esc(c.priceError) + '</p>';
+  else if (c.pick && !p) h += '<div class="spin"></div>';
+  else if (c.pick) {
+    const a = p.psa9, r = p.raw, t = p.psa10;
+    h += (p.later ? '<p class="note">' + (p.source === 'none' ? 'No free source has a price right now.' : 'PokeInvest is used up, so this price is from ' + esc(p.source) + '.') + ' It will be checked again later.</p>' : '') + '<p class="say">' + esc(verdict(p)) + '</p><div class="big">PSA 9, ' + (p.source === 'PokemonPriceTracker' ? 'current estimate' : 'last sold') + '<b>' + (!a && p.later ? 'Not checked' : usd(a && a.last)) + '</b>' + (a ? day(a.date) + '. Typical ' + usd(a.typical) + (a.sales == null ? '' : ' (' + a.sales + (a.sales === 1 ? ' sale)' : ' sales)')) : '') + '</div>'
+      + '<div class="two"><div>Ungraded<b>' + usd(r && r.by[c.cond]) + '</b><small>' + esc(c.cond) + (r && r.last != null ? '. Last sold ' + usd(r.last) + ', ' + day(r.date) : '') + '</small></div><div>PSA 10<b>' + usd(t && t.last) + '</b><small>' + (t && t.date ? 'Last sold ' + day(t.date) : '') + '</small></div></div>'
+      + '';
+    if (!c.slab) h += '<b>Condition</b><div class="chips">' + CONDS.map(x => '<button data-cond="' + x + '" aria-pressed="' + (x === c.cond) + '">' + x + '</button>').join('') + '</div>';
+  }
+  h += '<div class="ask"><button class="yes" data-yes' + (c.pick && !p && !c.priceError ? ' disabled' : '') + '>' + (c.pick ? 'Add to inventory' : 'Pick the printing first') + '</button><button data-no>No</button></div>'
+    + '<details><summary style="min-height:44px;padding-top:10px">Wrong card?</summary>' + (c.searched ? '' : c.others.map(x => altRow(x, 'alt')).join('')) + finder() + '</details>'
+    + (p && /^https:/.test(p.page) ? '<p style="margin-top:10px"><a target="_blank" rel="noopener" href="' + esc(p.page) + '">See the sales behind these prices</a></p>' : '') + '</div></div>';
+  w.innerHTML = h;
+}
+const finder = () => '<form class="row" data-find><input placeholder="Name and number" aria-label="Search by name and number"><button>Find</button></form>';
+$('work').onsubmit = e => { e.preventDefault(); const q = e.target.querySelector('input').value.trim(); if (q) lookup(q); };
+$('work').onclick = e => {
+  const b = e.target.closest('button'); if (!b || !cur) return; const d = b.dataset;
+  if (d.print) choose(cur.printings.find(x => x.id === d.print));
+  else if (d.alt) { const c = [cur.best].concat(cur.printings, cur.others).find(x => x && x.id === d.alt); if (cur.printings.indexOf(c) < 0) cur.printings = []; choose(c); }
+  else if (d.cond) { cur.cond = d.cond; draw(); }
+  else if ('yes' in d && !cur.pick) { $('which').scrollIntoView({block:'center'}); $('which').style.cssText = 'background:var(--sun);border-radius:8px;padding:4px 8px'; }
+  else if ('yes' in d) { cur.pile = pileNow; save(cur); next(); }
+  else if ('no' in d) next();
+};
+function next() { home(); scrollTo(0, 0); if ($('keep').checked) $('cam').click(); }
+let timer = 0;
+function toast(t, undo, label) {
+  $('toast').hidden = false; $('toast').firstChild.textContent = t;
+  const b = $('toast').lastChild; b.hidden = !undo; b.textContent = label || 'Undo'; b.onclick = () => { $('toast').hidden = true; undo(); };
+  clearTimeout(timer); if (undo && !label) timer = setTimeout(() => $('toast').hidden = true, 12000);
+}
+function save(c) {
+  const x = {...about(c.pick), id:c.pick.id, condition:c.cond, status:c.status, image:c.pick.image, notes:c.slab, pile:c.pile, rowId:uid()};
+  queue.push(x); keepq(); send(50);
+  toast(c.pick.card + ' added', () => unsave(x.rowId, c.pick.card));
+}
+function unsave(id, name) {
+  if (sending) { toast('Undoing...'); setTimeout(() => unsave(id, name), 700); return; }
+  const ok = () => { counts(); toast(name + ' removed'); timer = setTimeout(() => $('toast').hidden = true, 4000); };
+  if (queue.some(x => x.rowId === id)) { queue = queue.filter(x => x.rowId !== id); keepq(); ok(); return; }
+  run('removeCard', id).then(ok).catch(e => toast(e.message, () => {}, 'OK'));
+}
+function counts() { run('tally').then(t => { cfg.tally = t; showCounts(); }).catch(() => {}); }
+function showCounts() { const t = cfg.tally; if (t) $('tally').textContent = t.total + (t.total === 1 ? ' card' : ' cards') + ' in the collection, ' + t.today + ' added today' + (queue.length ? '. ' + queue.length + ' still saving' : ''); }
+
+/* ---- one photo of an album page ---- */
+let pg = null, pgn = 0;
+const SHAPES = [[3,3,'3 by 3'],[2,2,'2 by 2'],[2,3,'2 across, 3 down'],[3,4,'3 across, 4 down'],[4,3,'4 across, 3 down']];
+let shape = 0; try { shape = Math.min(SHAPES.length - 1, Math.max(0, +localStorage.getItem('shape') || 0)); } catch (e) {}
+function closePage() { pg = null; $('page').hidden = true; $('page').innerHTML = ''; home(); scrollTo(0, 0); }
+$('album').onclick = () => $('cam2').click();
+$('cam2').onchange = e => { const f = e.target.files[0]; e.target.value = ''; if (f) openPage(f); };
+function openPage(file) {
+  tab('scan'); home(); $('home').hidden = true; $('page').hidden = false; $('page').innerHTML = '<div class="spin"></div>';
+  const u = URL.createObjectURL(file), i = new Image();
+  i.onerror = () => { URL.revokeObjectURL(u); closePage(); fail(new Error('That file is not a photo this browser can open.')); };
+  i.onload = () => {
+    const k = Math.min(1, 3800 / Math.max(i.naturalWidth, i.naturalHeight)), c = document.createElement('canvas');
+    c.width = Math.round(i.naturalWidth * k); c.height = Math.round(i.naturalHeight * k);
+    c.getContext('2d').drawImage(i, 0, 0, c.width, c.height); URL.revokeObjectURL(u);
+    pg = {id:++pgn, src:c, corners:[[.04,.04],[.96,.04],[.96,.96],[.04,.96]], hand:{}, off:[], rows:null}; drawGrid();
+  };
+  i.src = u;
+}
+const mix = (a, b, t) => [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t];
+const spot = (x, y) => mix(mix(pg.corners[0], pg.corners[1], x), mix(pg.corners[3], pg.corners[2], x), y);
+function pocket(n) { const s = SHAPES[shape], x = n % s[0], y = Math.floor(n / s[0]); return [spot(x / s[0], y / s[1]), spot((x + 1) / s[0], y / s[1]), spot((x + 1) / s[0], (y + 1) / s[1]), spot(x / s[0], (y + 1) / s[1])]; }
+/* Cuts one pocket out, straightened, with a little room around it. */
+function cut(n, most) {
+  const W = pg.src.width, H = pg.src.height, q = pocket(n).map(a => [a[0] * W, a[1] * H]);
+  const w = Math.hypot(q[1][0] - q[0][0], q[1][1] - q[0][1]), h = Math.hypot(q[3][0] - q[0][0], q[3][1] - q[0][1]), k = Math.min(1.5, most / Math.max(w, h)), c = document.createElement('canvas');
+  c.width = Math.max(8, Math.round(w * k)); c.height = Math.max(8, Math.round(h * k));
+  const ax = (q[1][0] - q[0][0]) / c.width, ay = (q[1][1] - q[0][1]) / c.width, bx = (q[3][0] - q[0][0]) / c.height, by = (q[3][1] - q[0][1]) / c.height, d = ax * by - ay * bx, g = c.getContext('2d');
+  g.fillStyle = '#fff'; g.fillRect(0, 0, c.width, c.height);
+  if (!d) return c;
+  g.setTransform(by / d, -ay / d, -bx / d, ax / d, (bx * q[0][1] - by * q[0][0]) / d, (ay * q[0][0] - ax * q[0][1]) / d);
+  g.drawImage(pg.src, 0, 0); return c;
+}
+/* An empty pocket is close to one flat color. */
+function flat(n) {
+  const c = cut(n, 48), w = c.width, h = c.height, a = c.getContext('2d').getImageData(0, 0, w, h).data; let t = 0, tt = 0, m = 0;
+  for (let y = Math.round(h * .2); y < h * .8; y++) for (let x = Math.round(w * .2); x < w * .8; x++) { const j = (y * w + x) * 4, v = (a[j] + a[j + 1] + a[j + 2]) / 3; t += v; tt += v * v; m++; }
+  return Math.sqrt(Math.max(0, tt / m - t / m * (t / m))) < 9;
+}
+const pockets = () => SHAPES[shape][0] * SHAPES[shape][1];
+function drawGrid() {
+  $('page').innerHTML = '<h1>Line up the grid</h1><p class="soft">Drag the red corners so each card sits in its own box. Tap a box to skip it.</p><div class="chips" id="shapes">' + SHAPES.map((x, i) => '<button data-shape="' + i + '" aria-pressed="' + (i === shape) + '">' + x[2] + '</button>').join('') + '</div><div id="pgbox"><svg viewBox="0 0 1000 1000" preserveAspectRatio="none"></svg>' + ['Top left','Top right','Bottom right','Bottom left'].map((x, i) => '<button data-corner="' + i + '" aria-label="' + x + ' corner"></button>').join('') + '</div><div class="ask" style="position:static"><button class="yes" data-read></button><button data-close>Cancel</button></div><p class="soft" id="pgcost"></p>';
+  const c = document.createElement('canvas'), k = Math.min(1, 1100 / pg.src.width); c.width = Math.round(pg.src.width * k); c.height = Math.round(pg.src.height * k); c.getContext('2d').drawImage(pg.src, 0, 0, c.width, c.height); $('pgbox').prepend(c);
+  look(); scrollTo(0, 0);
+}
+function look() { pg.off = []; for (let n = 0; n < pockets(); n++) pg.off.push(n in pg.hand ? pg.hand[n] : flat(n)); lines(); }
+function lines() {
+  $('pgbox').querySelector('svg').innerHTML = pg.off.map((o, n) => '<polygon data-box="' + n + '"' + (o ? ' class="off"' : '') + ' points="' + pocket(n).map(a => (a[0] * 1000).toFixed(1) + ',' + (a[1] * 1000).toFixed(1)).join(' ') + '"/>').join('');
+  document.querySelectorAll('[data-corner]').forEach((b, i) => { b.style.left = pg.corners[i][0] * 100 + '%'; b.style.top = pg.corners[i][1] * 100 + '%'; });
+  const n = pg.off.filter(o => !o).length, left = Math.max(0, 500 - cfg.used), b = document.querySelector('[data-read]');
+  b.textContent = n === 1 ? 'Read 1 card' : 'Read ' + n + ' cards'; b.disabled = !n;
+  $('pgcost').textContent = 'Uses up to ' + n * 2 + ' lookups. About ' + left + ' of 500 are left this month.';
+}
+$('page').addEventListener('pointerdown', e => {
+  const h = e.target.closest('[data-corner]'); if (!h || !pg) return; e.preventDefault(); h.setPointerCapture(e.pointerId);
+  const i = +h.dataset.corner, r = $('pgbox').getBoundingClientRect(), dx = e.clientX - r.left - pg.corners[i][0] * r.width, dy = e.clientY - r.top - pg.corners[i][1] * r.height;
+  const move = v => { const z = $('pgbox').getBoundingClientRect(), x = (v.clientX - dx - z.left) / z.width, y = (v.clientY - dy - z.top) / z.height, right = i === 1 || i === 2, low = i > 1; pg.corners[i] = [Math.min(right ? 1 : .45, Math.max(right ? .55 : 0, x)), Math.min(low ? 1 : .45, Math.max(low ? .55 : 0, y))]; lines(); };
+  const up = () => { h.removeEventListener('pointermove', move); if (pg && !pg.rows) look(); };
+  h.addEventListener('pointermove', move); h.addEventListener('pointerup', up, {once:true}); h.addEventListener('pointercancel', up, {once:true});
+});
+const plainOne = c => /^(Regular|Holo|Holofoil)$/i.test(c.printing);
+function readPage() {
+  const me = pg; pg.rows = [];
+  pg.off.forEach((o, n) => { if (!o) pg.rows.push({n, crop:cut(n, 1280).toDataURL('image/jpeg', .86), thumb:cut(n, 200).toDataURL('image/jpeg', .8), state:'wait', on:false, prints:[], alts:[]}); });
+  pg.src = null; drawRows(); scrollTo(0, 0);
+  const go = () => { const r = me.rows.find(x => x.state === 'wait'); if (r && pg === me) return readOne(r, me).then(go); };
+  go(); go();
+}
+function readOne(r, me) {
+  r.state = 'read'; r.err = ''; drawRows();
+  return run('scan', r.crop.split(',')[1]).then(d => {
+    if (d.used) cfg.used = d.used;
+    if (!d.found) { r.state = 'ok'; r.why = 'No card found here. Search for it, or leave it out.'; return; }
+    r.state = 'ok'; r.prints = d.printings; r.alts = d.others; r.owned = d.owned; r.slab = d.slab;
+    r.pick = d.printings.length && !d.common ? null : d.printings[0] || d.best; r.best = d.best; r.prices = d.prices;
+    r.why = d.unsure || d.match < .8 ? 'Not sure. Check it against your photo.' : !r.pick ? 'Pick the printing.' : !plainOne(r.pick) ? 'Check the version: ' + r.pick.printing + '.' : '';
+    r.on = !r.why;
+  }).catch(e => { r.state = 'err'; r.err = e.message; }).then(() => { if (pg === me) drawRows(); });
+}
+function rowHtml(r, i) {
+  const c = r.pick || r.best, a = r.prices && r.prices.psa9, have = r.pick && r.owned && r.owned[r.pick.id];
+  let h = '<div class="pk' + (r.why && !r.on && r.state === 'ok' ? ' doubt' : '') + '" data-i="' + i + '"><input type="checkbox" data-on aria-label="Add ' + esc(c ? c.card : 'this card') + '"' + (r.on ? ' checked' : '') + (r.state !== 'ok' || !r.pick ? ' disabled' : '') + '><img alt="Your photo" src="' + r.thumb + '"><div>';
+  if (r.state === 'done') return h + '<b>' + esc(c.card) + '</b><p class="soft">Added</p></div><div></div></div>';
+  if (r.state === 'wait' || r.state === 'read') return h + '<p class="soft">' + (r.state === 'read' ? 'Reading...' : 'Waiting') + '</p></div><div></div></div>';
+  if (r.state === 'err') return h + '<p>' + esc(r.err) + '</p></div><button data-again>Try again</button></div>';
+  h += (c ? '<b>' + esc(c.card) + '</b><br><small>' + esc(c.set) + ' #' + esc(c.number) + (plainOne(c) || !r.pick ? '' : ', ' + esc(c.printing)) + (have ? '. Already have ' + have : '') + '</small>' : '') + (r.why && !r.on ? '<p><b>' + esc(r.why) + '</b></p>' : '') + '</div><div class="v">' + (c ? '<b>' + (r.prices ? usd(a && a.last) : r.loading ? '...' : '') + '</b><small>' + (r.prices ? 'PSA 9<br>' : '') + usd(c.raw) + ' raw</small>' : '') + '</div><div class="fix">';
+  if (r.prints.length) h += '<div class="chips">' + r.prints.map(x => '<button data-take="' + esc(x.id) + '" aria-pressed="' + (r.pick === x) + '">' + esc(x.printing) + ', ' + usd(x.raw) + '</button>').join('') + '</div>';
+  h += '<button data-fix aria-expanded="' + !!r.open + '">' + (r.open ? 'Close' : 'Wrong card?') + '</button>';
+  if (r.open) h += (r.best && r.pick !== r.best && !r.prints.length ? [r.best] : []).concat(r.alts).map(x => '<button class="alt" data-take="' + esc(x.id) + '">' + pic(x.image) + '<span>' + esc(x.card) + (x.printing === 'Regular' ? '' : ' (' + esc(x.printing) + ')') + '<br><small>' + esc(x.set) + ' #' + esc(x.number) + '</small></span><b>' + usd(x.raw) + '</b></button>').join('') + '<form class="row"><input value="' + esc(r.q || '') + '" placeholder="Name and number" aria-label="Search by name and number"><button>Find</button></form><p>' + esc(r.msg || '') + '</p>';
+  return h + '</div></div>';
+}
+function drawRows() {
+  const l = pg.rows, on = l.filter(r => r.on && r.state === 'ok').length, busyN = l.filter(r => r.state === 'wait' || r.state === 'read').length, open = l.filter(r => r.state === 'ok' && !r.on).length, done = l.filter(r => r.state === 'done').length;
+  const f = document.activeElement, typed = f && f.closest && f.closest('.pk form') ? {i:f.closest('.pk').dataset.i, v:f.value} : null;
+  $('page').innerHTML = '<h1>' + (busyN ? 'Reading the page' : done && !on && !open ? 'Page added' : 'Check the page') + '</h1><p class="soft" aria-live="polite">' + (busyN ? (l.length - busyN) + ' of ' + l.length + ' read.' : (done ? done + ' added. ' : '') + (open ? open + (open === 1 ? ' card needs' : ' cards need') + ' a look. Tick it when it is right.' : '')) + ' Prices are the last PSA 9 sale and ungraded. Added as Near Mint' + (pileNow ? ' to ' + esc(pileNow) : '') + '.</p>' + l.map(rowHtml).join('')
+    + '<div class="ask">' + (on || busyN || !done ? '<button class="yes" data-addall' + (on && !busyN ? '' : ' disabled') + '>' + (on === 1 ? 'Add 1 card' : 'Add ' + on + ' cards') + '</button>' : '<button class="yes" data-nextpage>Scan next page</button>') + '<button data-close>' + (done ? 'Done' : 'Cancel') + '</button></div>';
+  if (typed) { const t = $('page').querySelector('.pk[data-i="' + typed.i + '"] form input'); if (t) { t.value = typed.v; t.focus(); } }
+}
+function take(r, c) {
+  r.pick = c; r.on = true; r.open = false; r.prices = null; r.loading = true; if (r.prints.indexOf(c) < 0) r.prints = []; const me = pg; drawRows();
+  run('price', c.id, about(c)).then(d => { if (r.pick === c) { r.prices = d.prices; r.owned = {...r.owned, [c.id]:d.owned}; } }).catch(() => {}).then(() => { if (r.pick === c) r.loading = false; if (pg === me) drawRows(); });
+}
+$('page').onclick = e => {
+  if (!pg) return; const t = e.target, b = t.closest('button'), box = t.closest('[data-box]');
+  if (box && !pg.rows) { const n = +box.dataset.box; pg.hand[n] = pg.off[n] = !pg.off[n]; lines(); return; }
+  if (!b) return; const d = b.dataset, k = b.closest('.pk'), r = k && pg.rows[+k.dataset.i], me = pg;
+  if (d.shape) { shape = +d.shape; try { localStorage.setItem('shape', shape); } catch (x) {} pg.hand = {}; document.querySelectorAll('[data-shape]').forEach(x => x.setAttribute('aria-pressed', x === b)); look(); }
+  else if ('read' in d) readPage();
+  else if ('close' in d) closePage();
+  else if ('nextpage' in d) $('cam2').click();
+  else if ('again' in d) readOne(r, me);
+  else if ('fix' in d) { r.open = !r.open; drawRows(); }
+  else if (d.take) take(r, r.prints.concat(r.best || [], r.alts).find(x => x.id === d.take));
+  else if ('addall' in d) {
+    const l = pg.rows.filter(x => x.on && x.state === 'ok'), ids = [];
+    l.forEach(x => { const id = uid(); ids.push(id); queue.push({...about(x.pick), id:x.pick.id, condition:CONDS[0], status:x.slab ? 'Graded' : STATES[0], image:x.pick.image, notes:x.slab || '', pile:pileNow, rowId:id}); x.state = 'done'; });
+    keepq(); send(50); drawRows(); scrollTo(0, 0);
+    toast(l.length + (l.length === 1 ? ' card' : ' cards') + ' added', () => undoPage(ids, l, me));
+  }
+};
+$('page').onchange = e => { if ('on' in e.target.dataset) { const r = pg.rows[+e.target.closest('.pk').dataset.i]; r.on = e.target.checked; drawRows(); } };
+$('page').onsubmit = e => {
+  e.preventDefault(); const r = pg.rows[+e.target.closest('.pk').dataset.i], q = e.target.querySelector('input').value.trim(), me = pg; if (!q) return;
+  r.q = q; r.msg = 'Searching...'; if (document.activeElement) document.activeElement.blur(); drawRows();
+  run('find', q).then(l => { r.alts = l; r.msg = l.length ? '' : 'Nothing matched. Try the name plus the number printed on the card.'; }).catch(x => { r.msg = x.message; }).then(() => { if (pg === me) drawRows(); });
+};
+function undoPage(ids, l, me) {
+  if (sending) { toast('Undoing...'); setTimeout(() => undoPage(ids, l, me), 700); return; }
+  const saved = ids.filter(id => !queue.some(x => x.rowId === id)); queue = queue.filter(x => ids.indexOf(x.rowId) < 0); keepq(); toast('Undoing...');
+  run('removeCards', saved).then(() => { l.forEach(x => { x.state = 'ok'; }); if (pg === me) drawRows(); counts(); toast(ids.length + (ids.length === 1 ? ' card' : ' cards') + ' removed'); timer = setTimeout(() => $('toast').hidden = true, 4000); }).catch(x => toast(x.message, () => undoPage(ids, l, me), 'Try again'));
+}
+
+/* ---- many cards by number ---- */
+let set = null, queue = [], added = [], sending = false, qerr = '';
+try { queue = JSON.parse(localStorage.getItem('queue') || '[]'); } catch (e) { queue = []; }
+const keepq = () => { try { localStorage.setItem('queue', JSON.stringify(queue)); } catch (e) {} };
+const norm = n => String(n || '').trim().toUpperCase().split('/')[0].replace(/^([A-Z]*)0+(?=[0-9])/, '$1');
+const uid = () => Date.now().toString(36) + '-' + Array.from(crypto.getRandomValues(new Uint32Array(3)), x => x.toString(36)).join('');
+function bulk(on) { $('bulk').hidden = !on; $('home').hidden = on; $('work').hidden = on; if (on) { $('work').innerHTML = ''; showSets(); } }
+$('bynum').onclick = () => bulk(true);
+const setRow = (x, note) => '<button class="alt" data-set="' + esc(x.key) + '" data-have="' + (x.n && !x.old ? 1 : '') + '"><span>' + esc(x.name) + '<br><small>' + esc(note) + '</small></span><b>' + (x.n && !x.old ? 'Open' : 'Load') + '</b></button>';
+function showSets() {
+  $('typing').hidden = true; $('pickset').hidden = false; $('sets').innerHTML = '<div class="spin"></div>';
+  run('mySets').then(l => { $('sets').innerHTML = l.length ? '<h2>Loaded sets</h2>' + l.map(x => setRow(x, x.old ? 'Prices are over 35 days old, load again (about ' + Math.ceil(x.n / 10) + ' lookups)' : x.n + ' cards ready')).join('') : ''; }).catch(e => { $('sets').innerHTML = '<p class="note err">' + esc(e.message) + '</p>'; });
+}
+$('fset').onsubmit = e => {
+  e.preventDefault(); const q = $('sq').value.trim(); if (!q) return; $('sets').innerHTML = '<div class="spin"></div>';
+  Promise.all([run('findSets', q), run('mySets')]).then(r => { $('sets').innerHTML = r[0].length ? r[0].map(x => { const m = r[1].find(y => y.key === x.key); return setRow(m || x, m && !m.old ? m.n + ' cards ready' : 'Not loaded yet'); }).join('') : '<p class="note">No set found. Try the exact set name, or the name of a card in it.</p>'; }).catch(x => { $('sets').innerHTML = '<p class="note err">' + esc(x.message) + '</p>'; });
+};
+$('sets').onclick = e => {
+  const b = e.target.closest('[data-set]'); if (!b) return; const k = b.dataset.set;
+  $('sets').innerHTML = '<div class="spin"></div><p style="text-align:center">Loading the set...</p>';
+  run(b.dataset.have ? 'setCards' : 'loadSet', k).then(d => {
+    set = d; added = []; if (d.used != null) cfg.used = d.used;
+    $('pickset').hidden = true; $('typing').hidden = false; $('setname').textContent = d.name;
+    $('setinfo').textContent = 'Prices from ' + d.loaded + '. Added as Near Mint. ' + d.used + ' of 500 lookups used this month.'; $('added').innerHTML = ''; $('num').value = ''; match(); state(); $('num').focus();
+  }).catch(x => { $('sets').innerHTML = '<p class="note err">' + esc(x.message) + '</p>'; });
+};
+const hits = () => { const n = norm($('num').value); return n && set ? set.cards.filter(c => norm(c.number) === n) : []; };
+function match() {
+  const h = hits();
+  $('match').innerHTML = h.length ? (h.length > 1 ? '<p class="soft">Tap the printing you have.</p>' : '') + h.map(c => '<button class="hit" data-add="' + esc(c.id) + '"><b>' + esc(c.card) + '</b><b>' + usd(c.psa9) + '</b><span>' + esc(c.printing) + (c.owned ? ', have ' + c.owned : '') + '</span><span>PSA 9</span><span>' + usd(c.raw) + ' ungraded</span><span>PSA 10: ' + usd(c.psa10) + '</span></button>').join('') : $('num').value.trim() ? '<p class="soft">No card with that number in this set.</p>' : '<p class="soft">Type the number before the slash. For 065/182, type 65.</p>';
+}
+$('num').oninput = match;
+$('abc').onclick = () => { const t = $('num').inputMode === 'numeric'; $('num').inputMode = t ? 'text' : 'numeric'; $('abc').setAttribute('aria-pressed', t); $('num').focus(); };
+$('fnum').onsubmit = e => { e.preventDefault(); const h = hits(); if (h.length === 1) put(h[0]); };
+$('match').onclick = e => { const b = e.target.closest('[data-add]'); if (b) put(set.cards.find(c => c.id === b.dataset.add)); };
+function put(c) {
+  const n = Math.min(50, Math.max(1, parseInt($('qty').value, 10) || 1));
+  for (let i = 0; i < n; i++) { const x = {id:c.id, condition:CONDS[0], status:STATES[0], pile:pileNow, rowId:uid()}; c.owned++; queue.push(x); added.unshift({r:x.rowId, c}); }
+  keepq(); $('qty').value = 1; $('num').value = ''; match(); drawAdded(); $('num').focus(); send();
+}
+function drawAdded() { $('added').innerHTML = added.slice(0, 15).map(a => '<div class="done"><span>' + esc(a.c.card) + (a.c.printing === 'Regular' ? '' : ' (' + esc(a.c.printing) + ')') + ' #' + esc(a.c.number) + '</span><b>' + usd(a.c.psa9) + '</b><button data-undo="' + esc(a.r) + '">Undo</button></div>').join(''); }
+function state() { $('qstate').innerHTML = qerr ? '<span class="note err" style="display:block">' + esc(queue.length + ' not saved yet. ' + qerr) + ' <button data-retry>Try again</button></span>' : added.length ? added.length + ' added' + (pileNow ? ' to ' + pileNow : '') + (queue.length ? ', saving ' + queue.length + '...' : ', all saved') : ''; }
+function send(wait) {
+  if (sending || !queue.length) return state();
+  sending = true; qerr = ''; state(); showCounts();
+  setTimeout(() => {
+    run('addMany', queue.slice(0, 50)).then(ids => { queue = queue.filter(x => ids.indexOf(x.rowId) < 0); keepq(); sending = false; if (!queue.length) counts(); send(); })
+      .catch(e => { sending = false; qerr = e.message; state(); showCounts(); if ($('typing').hidden || $('bulk').hidden) toast(queue.length + (queue.length === 1 ? ' card is' : ' cards are') + ' not saved yet. ' + e.message, () => { $('toast').hidden = true; send(50); }, 'Try again'); });
+  }, typeof wait === 'number' ? wait : 1200);
+}
+$('bulk').onclick = e => {
+  const d = e.target.dataset;
+  if ('back' in d) bulk(false); else if ('sets' in d) showSets(); else if ('retry' in d) send();
+  else if (d.undo) {
+    const a = added.find(x => x.r === d.undo), gone1 = () => { a.c.owned--; added = added.filter(x => x !== a); drawAdded(); match(); state(); };
+    if (!sending && queue.some(x => x.rowId === a.r)) { queue = queue.filter(x => x.rowId !== a.r); keepq(); gone1(); return; }
+    if (queue.some(x => x.rowId === a.r)) { e.target.textContent = 'Saving...'; setTimeout(drawAdded, 2500); return; }
+    e.target.disabled = true; run('removeCard', a.r).then(() => { gone1(); counts(); }).catch(x => { qerr = ''; $('qstate').textContent = x.message; });
+  }
+};
+if (queue.length) send();
+
+/* ---- collection ---- */
+function loadMoved() {
+  run('changes').then(l => {
+    const box = $('moved'), last = l.length && l[0].on, up = l.filter(x => x.on === last && (x.diff == null || x.diff > 0));
+    box.hidden = !l.length; if (!l.length) return;
+    box.firstElementChild.textContent = up.length ? up.length + (up.length === 1 ? ' price' : ' prices') + ' up on ' + last : 'Price changes';
+    box.lastElementChild.innerHTML = '<table>' + l.slice(0, 40).map(x => '<tr><td><b>' + esc(x.card) + '</b><br><small>' + esc(x.what) + ', found ' + esc(x.on) + '</small></td><td>' + (x.from == null ? 'First sale<br><b>' + usd(x.to) + '</b>' : '<b>' + (x.diff > 0 ? '+' : '') + usd(x.diff) + '</b><br><small>' + usd(x.from) + ' to ' + usd(x.to) + '</small>') + '</td></tr>').join('') + '</table>';
+  }).catch(() => { $('moved').hidden = true; });
+}
+function loadCards() { loadMoved(); loadChart(); if (!cards.length) $('list').innerHTML = '<div class="spin"></div>'; run('collection').then(l => { cards = l; if ($('inpile').dataset.set && $('inpile').value === '' && !l.some(c => !c.pile)) $('inpile').value = '*'; list(); }).catch(e => { $('list').innerHTML = '<p class="note err">' + esc(e.message) + '</p>'; }); }
+let shownMax = 100, picking = false, picked = new Set(), shownIds = [];
+function selState() {
+  $('selbar').hidden = !picking; $('sel').setAttribute('aria-pressed', picking); $('sel').textContent = picking ? 'Done' : 'Select';
+  $('seln').textContent = picked.size + ' selected'; $('movepile').disabled = $('movestat').disabled = !picked.size;
+}
+$('sel').onclick = () => { picking = !picking; picked.clear(); list(); };
+$('selall').onclick = () => { const all = shownIds.every(x => picked.has(x)); shownIds.forEach(x => all ? picked.delete(x) : picked.add(x)); list(); };
+function movePicked(pile, ids) {
+  $('seln').textContent = 'Moving...';
+  return run('moveCards', ids, pile).then(l => { piles = l; cards.forEach(c => { if (ids.indexOf(c.rowId) >= 0) c.pile = pile; }); fillPiles(); picked.clear(); list(); toast(ids.length + (ids.length === 1 ? ' card' : ' cards') + ' moved to ' + (pile || 'no pile')); timer = setTimeout(() => $('toast').hidden = true, 4000); }).catch(x => { toast(x.message, loadCards, 'Reload'); });
+}
+$('movepile').onchange = () => {
+  const v = $('movepile').value; if (v === '*') return;
+  if (v === '+') { $('movepile').value = '*'; const n = document.createElement('form'); n.className = 'row'; n.style.cssText = 'grid-column:1/-1;margin:0'; n.innerHTML = '<input placeholder="Name the new pile" aria-label="Name the new pile" maxlength="40"><button>Move</button>'; $('selbar').append(n); n.firstChild.focus(); n.onsubmit = e => { e.preventDefault(); const t = addPile(n.firstChild.value); if (!t) return; n.remove(); keepPiles(); movePicked(t, Array.from(picked)); }; return; }
+  movePicked(v, Array.from(picked));
+};
+$('movestat').onchange = () => {
+  const v = $('movestat').value; if (!v) return; $('seln').textContent = 'Saving...';
+  run('setStatusMany', Array.from(picked), v).then(l => { const n = picked.size; cards = l; picked.clear(); fillPiles(); list(); toast(n + (n === 1 ? ' card' : ' cards') + ' set to ' + v); timer = setTimeout(() => $('toast').hidden = true, 4000); }).catch(x => { toast(x.message, loadCards, 'Reload'); });
+};
+const feeFor = v => { let x = 0; cfg.settings.fees.forEach(f => { if (v >= f[0]) x = f[1]; }); return x; };
+const ten = c => c.psa10 == null || c.raw == null ? null : c.psa10 - c.raw - feeFor(c.psa10);
+const rank = c => c.verdict === 'Send' ? 3 : c.verdict === 'Closer look' ? 2 : c.verdict === 'Check price' ? 1 : 0;
+$('top').onclick = e => { const f = e.target.dataset.fee; if (!f) return; $('topnote').textContent = 'Updating every card...'; run('setFee', f).then(x => { cfg.settings = x; return run('collection'); }).then(l => { cards = l; list(); }).catch(x => { $('topnote').textContent = x.message; }); };
+function topList(l, n) {
+  l = l.filter(c => (c.status === 'In collection' || c.status === 'To grade') && c.gain != null).sort((a, b) => rank(b) - rank(a) || (rank(a) === 2 ? ten(b) - ten(a) : b.gain - a.gain)).slice(0, n);
+  const good = l.filter(c => rank(c) > 1).length, sum = f => l.reduce((a, c) => a + (f(c) || 0), 0), fee = cfg.settings.fees[0][1];
+  $('topsum').textContent = 'All ' + l.length + ' together: ' + (sum(c => c.gain) < 0 ? 'lose ' : 'gain ') + usd(Math.abs(sum(c => c.gain))) + ' if every card gets a 9, ' + (sum(ten) < 0 ? 'lose ' : 'gain ') + usd(Math.abs(sum(ten))) + ' if every card gets a 10';
+  $('topnote').textContent = good + (good === 1 ? ' card is' : ' cards are') + ' marked Send or Closer look. After fees of ' + usd(sum(c => feeFor(c.psa9))) + ', before shipping.' + (fee < 39 ? ' Bulk needs a Collectors Club membership (from $149 a year), at least 15 cards, and takes cards up to $500.' : '');
+  document.querySelectorAll('[data-fee]').forEach(b => b.setAttribute('aria-pressed', +b.dataset.fee === fee));
+  return l;
+}
+function list() {
+  const own = cards.filter(c => !gone(c)), sum = k => own.reduce((a, c) => a + (c[k] || 0), 0), send = own.filter(c => c.verdict === 'Send');
+  $('nums').innerHTML = '<div>Cards<b>' + own.length + '</b></div><div>Ungraded value<b>' + usd(sum('raw')) + '</b></div><div>Value at PSA 9<b>' + usd(sum('psa9')) + '</b></div><div>Worth sending<b>' + send.length + '</b></div>';
+  const f = $('filter').value.toLowerCase(), s = $('sort').value, w = $('show').value, v = $('value').value.split(':'), pl = $('inpile').value;
+  const many = {}; own.forEach(c => { many[c.id] = (many[c.id] || 0) + 1; });
+  let l = cards.map((c, i) => ({...c, i})).filter(c => (c.card + ' ' + c.set + ' ' + c.printing).toLowerCase().includes(f) && (pl === '*' || c.pile === pl) && (w === 'all' || (w === 'own' ? !gone(c) : w === 'dup' ? !gone(c) && many[c.id] > 1 : w[1] === ':' ? w[0] === 't' ? !gone(c) : c.verdict === w.slice(2) : c.status === w)) && (!v[0] || (c[v[0]] != null && c[v[0]] >= +v[1] && c[v[0]] < +v[2])));
+  l.sort((a, b) => s === 'card' ? a.card.localeCompare(b.card) : s === 'new' ? b.i - a.i : (b[s] == null ? -1e9 : b[s]) - (a[s] == null ? -1e9 : a[s]));
+  if (w === 'dup') l.sort((a, b) => a.card.localeCompare(b.card) || a.id.localeCompare(b.id));
+  $('top').hidden = w[0] !== 't'; $('sort').hidden = w[0] === 't';
+  if (w[0] === 't') l = topList(l, +w.slice(2));
+  shownIds = l.map(c => c.rowId); selState();
+  const add = k => l.reduce((a, c) => a + (c[k] || 0), 0);
+  $('shown').textContent = l.length ? l.length + (l.length === 1 ? ' card: ' : ' cards: ') + usd(add('psa9')) + ' at PSA 9, ' + usd(add('raw')) + ' ungraded' : '';
+  if (w === 'dup' && l.length) { const kinds = new Set(l.map(c => c.id)).size; $('shown').textContent = kinds + (kinds === 1 ? ' card' : ' cards') + ' with more than one copy, ' + (l.length - kinds) + (l.length - kinds === 1 ? ' extra' : ' extras'); }
+  $('list').innerHTML = l.length ? l.slice(0, shownMax).map(c => '<div class="it">' + (picking ? '<label class="tick"><input type="checkbox" data-pick="' + esc(c.rowId) + '"' + (picked.has(c.rowId) ? ' checked' : '') + ' aria-label="Select ' + esc(c.card) + '"></label>' : pic(c.image)) + '<div><b>' + esc(c.card) + '</b>' + (c.printing === 'Regular' ? '' : ' (' + esc(c.printing) + ')') + (many[c.id] > 1 && !gone(c) ? ' <span class="tag">' + many[c.id] + ' copies</span>' : '') + '<br><small>' + esc(c.set) + ' #' + esc(c.number) + (c.pile ? '<br><b>' + esc(c.pile) + '</b>' : '') + '<br>Scanned ' + esc(c.scanned) + (c.psa9on ? '<br>PSA 9 sold ' + esc(c.psa9on) : '') + (c.second == null ? '' : '<br>PSA 9 second source ' + usd(c.second)) + (c.tcgp == null ? '' : '<br>TCGplayer ungraded ' + usd(c.tcgp)) + (c.notes ? '<br>' + esc(c.notes) : '') + '</small><br><span class="tag ' + esc(c.verdict.split(' ')[0]) + '">' + esc(c.verdict) + '</span>' + (c.gain == null ? '' : ' <small>' + (c.gain < 0 ? '' : '+') + usd(c.gain) + ' at PSA 9' + (ten(c) == null ? '' : ', ' + (ten(c) < 0 ? '' : '+') + usd(ten(c)) + ' at PSA 10') + '</small>') + '</div><div class="v"><b>' + usd(c.psa9) + '</b><small>PSA 9<br>' + usd(c.raw) + ' raw' + (c.psa10 == null ? '' : '<br>' + usd(c.psa10) + ' PSA 10') + '</small></div><div class="act"><select data-id="' + esc(c.rowId) + '" aria-label="Status">' + STATES.map(x => '<option' + (x === c.status ? ' selected' : '') + '>' + x + '</option>').join('') + '</select><button data-log="' + esc(c.id) + '">Prices</button><button data-del="' + esc(c.rowId) + '">Remove</button></div><div class="log" hidden></div></div>').join('') + (l.length > shownMax ? '<button data-more style="width:100%;margin-top:12px">Show more</button>' : '')
+    : '<p class="soft" style="margin-top:20px">' + (cards.length ? (w === 'dup' ? 'No duplicates here.' : 'No cards match. Change the filters above.') : 'No cards yet. Scan the first one.') + '</p>';
+}
+$('inpile').addEventListener('change', () => { $('inpile').dataset.set = 1; });
+$('inpile').onchange = $('filter').oninput = $('sort').onchange = $('show').onchange = $('value').onchange = () => { shownMax = 100; list(); };
+$('list').onchange = e => { const k = e.target.dataset.pick; if (k) { e.target.checked ? picked.add(k) : picked.delete(k); return selState(); } const id = e.target.dataset.id, v = e.target.value; if (id) run('setStatus', id, v).then(n => { const c = cards.find(x => x.rowId === id); c.status = v; c.notes = n; if (v === 'In collection' || v === 'To grade') return loadCards(); c.verdict = v; list(); }).catch(x => { toast(x.message, loadCards, 'Reload'); }); };
+$('list').onclick = e => {
+  const b = e.target, id = b.dataset.del;
+  if ('more' in b.dataset) { shownMax += 100; list(); return; }
+  if (b.dataset.log) {
+    const box = b.closest('.it').querySelector('.log'); box.hidden = !box.hidden; if (box.hidden) return;
+    box.textContent = 'Loading...';
+    run('priceLog', b.dataset.log).then(l => { box.innerHTML = l.length ? '<table><tr><th>Checked</th><th>PSA 9 last sold</th><th>Ungraded</th></tr>' + l.map(x => '<tr><td>' + esc(x.on) + '</td><td><b>' + usd(x.psa9) + '</b>' + (x.sold ? '<br><small>' + esc(x.sold) + '</small>' : '') + '</td><td>' + usd(x.raw) + '</td></tr>').join('') + '</table>' : 'No prices saved yet.'; }).catch(x => { box.textContent = x.message; });
+    return;
+  }
+  if (!id) return;
+  if (!b.dataset.sure) { b.dataset.sure = 1; b.textContent = 'Tap again'; setTimeout(() => { delete b.dataset.sure; b.textContent = 'Remove'; }, 3000); return; }
+  b.disabled = true; run('removeCard', id).then(() => { cards = cards.filter(c => c.rowId !== id); list(); }).catch(x => { $('list').insertAdjacentHTML('afterbegin', '<p class="note err">' + esc(x.message) + '</p>'); });
+};
+
+/* ---- value over time ---- */
+let hist = [];
+function loadChart() { run('valueLog').then(l => { hist = l; $('chartbox').hidden = !l.length; chart(); }).catch(() => { $('chartbox').hidden = true; }); }
+$('chartbox').ontoggle = chart;
+function chart(at) {
+  if (!$('chartbox').open || !hist.length) return;
+  const last = hist[hist.length - 1], one = i => '<b>' + esc(hist[i].on) + '</b>: ' + usd(hist[i].nine) + ' at PSA 9, ' + usd(hist[i].raw) + ' ungraded, ' + hist[i].n + ' cards';
+  if (hist.length < 2) { $('chart').innerHTML = '<p>' + one(0) + '. The line starts tomorrow, after the second daily check.</p>'; return; }
+  const W = Math.max(280, $('chart').clientWidth), H = 220, L = 8, Rr = 78, T = 14, B = 28, top = Math.max(...hist.map(h => Math.max(h.nine, h.raw))) * 1.08 || 1, t0 = hist[0].t, t1 = last.t;
+  const x = t => L + (t - t0) / (t1 - t0 || 1) * (W - L - Rr), y = v => T + (1 - v / top) * (H - T - B), line = k => hist.map((h, i) => (i ? 'L' : 'M') + x(h.t).toFixed(1) + ' ' + y(h[k]).toFixed(1)).join('');
+  let a = y(last.nine), b = y(last.raw); if (Math.abs(a - b) < 18) { if (a <= b) b = a + 18; else a = b + 18; }
+  const i = typeof at === 'number' ? at : -1, short = t => new Date(t).toLocaleDateString('en-US', {month:'short', day:'numeric'});
+  $('chart').innerHTML = '<svg viewBox="0 0 ' + W + ' ' + H + '" role="img" aria-label="Collection value over time">' + [0, .5, 1].map(f => '<line x1="' + L + '" x2="' + (W - Rr) + '" y1="' + y(top * f / 1.08) + '" y2="' + y(top * f / 1.08) + '" stroke="#cfd6e6"/><text x="' + L + '" y="' + (y(top * f / 1.08) - 4) + '" font-size="13" fill="#5b6687">' + (f ? '$' + Math.round(top * f / 1.08).toLocaleString('en-US') : '') + '</text>').join('') + '<path d="' + line('raw') + '" fill="none" stroke="#e5383b" stroke-width="2" stroke-linejoin="round"/><path d="' + line('nine') + '" fill="none" stroke="#1d2b53" stroke-width="2" stroke-linejoin="round"/>' + (i < 0 ? '' : '<line x1="' + x(hist[i].t) + '" x2="' + x(hist[i].t) + '" y1="' + T + '" y2="' + (H - B) + '" stroke="#5b6687"/>' + [['raw','#e5383b'],['nine','#1d2b53']].map(k => '<circle cx="' + x(hist[i].t) + '" cy="' + y(hist[i][k[0]]) + '" r="5" fill="' + k[1] + '" stroke="#eef1f8" stroke-width="2"/>').join('')) + '<text x="' + (W - Rr + 8) + '" y="' + (a + 4) + '" font-size="14" font-weight="700" fill="#1d2b53">PSA 9</text><text x="' + (W - Rr + 8) + '" y="' + (b + 4) + '" font-size="14" font-weight="700" fill="#1d2b53">Ungraded</text><text x="' + L + '" y="' + (H - 8) + '" font-size="13" fill="#5b6687">' + short(t0) + '</text><text x="' + (W - Rr) + '" y="' + (H - 8) + '" font-size="13" text-anchor="end" fill="#5b6687">' + short(t1) + '</text></svg><p>' + one(i < 0 ? hist.length - 1 : i) + '</p>';
+  const find = e => { const q = $('chart').querySelector('svg').getBoundingClientRect(), t = t0 + ((e.clientX - q.left) / q.width * W - L) / (W - L - Rr) * (t1 - t0); let m = 0; hist.forEach((h, j) => { if (Math.abs(h.t - t) < Math.abs(hist[m].t - t)) m = j; }); if (m !== i) chart(m); };
+  $('chart').onpointermove = $('chart').onpointerdown = e => { if (e.target.closest('svg')) find(e); };
+}
+
+/* ---- sets ---- */
+function loadSets() {
+  $('setone').hidden = true; $('setsall').hidden = false; $('setrows').innerHTML = '<div class="spin"></div>';
+  run('checklists').then(r => { $('setrows').innerHTML = (r.note ? '<p class="note">' + esc(r.note) + '</p>' : '') + (r.sets.length ? r.sets.map(x => '<div class="prow"><button class="open"' + (x.total ? ' data-s="' + esc(x.name) + '"' : ' disabled style="opacity:1"') + '>' + esc(x.name) + '<br><small>' + x.cards + (x.cards === 1 ? ' card' : ' cards') + (x.total ? '' : ', no checklist for this one') + '</small></button><b>' + (x.total ? x.have + ' of ' + x.total : '') + '</b>' + (x.total ? '<div class="sbar"><i style="width:' + (x.have / x.total * 100).toFixed(1) + '%"></i></div>' : '') + '</div>').join('') : '<p class="soft">Sets show up here once cards are added.</p>'); })
+    .catch(e => { $('setrows').innerHTML = '<p class="note err">' + esc(e.message) + '</p>'; });
+}
+let check = null, checkShow = 'no';
+$('setrows').onclick = e => { const b = e.target.closest('[data-s]'); if (!b) return; $('setsall').hidden = true; $('setone').hidden = false; $('setone').innerHTML = '<div class="spin"></div>'; checkShow = 'no'; run('checklist', b.dataset.s).then(r => { check = r; drawCheck(); }).catch(x => { $('setone').innerHTML = '<p class="note err">' + esc(x.message) + '</p><button data-b>Back to sets</button>'; }); };
+function drawCheck() {
+  const have = check.cards.filter(c => c.have).length, l = check.cards.filter(c => checkShow === 'all' || c.have === (checkShow === 'yes'));
+  $('setone').innerHTML = '<p><button data-b>Back to sets</button></p><h1>' + esc(check.name) + '</h1><p class="soft">' + have + ' of ' + check.cards.length + '. Any printing of a card counts.</p><div class="chips">' + [['no','Missing ' + (check.cards.length - have)],['yes','Have ' + have],['all','All']].map(x => '<button data-c="' + x[0] + '" aria-pressed="' + (x[0] === checkShow) + '">' + x[1] + '</button>').join('') + '</div><div class="grid">' + l.map(c => '<div class="' + (c.have ? 'yes' : 'no') + '">' + pic(c.image) + '<b>#' + esc(c.n) + '</b> ' + esc(c.card) + '</div>').join('') + '</div>';
+}
+$('setone').onclick = e => { const d = e.target.dataset; if ('b' in d) loadSets(); else if (d.c) { checkShow = d.c; drawCheck(); } };
+
+/* ---- PSA orders ---- */
+function loadPsa() { if (!cards.length) $('psalist').innerHTML = '<div class="spin"></div>'; run('collection').then(l => { cards = l; drawPsa(); }).catch(e => { $('psalist').innerHTML = '<p class="note err">' + esc(e.message) + '</p>'; }); }
+const profit = c => c.worth == null || c.cost == null ? null : c.worth - (c.raw || 0) - c.cost;
+function drawPsa() {
+  const out = cards.filter(c => c.status === 'At PSA'), back = cards.filter(c => c.grade != null), sum = (l, f) => l.reduce((a, c) => a + (f(c) || 0), 0), pr = back.filter(c => profit(c) != null), by = {};
+  $('psanums').innerHTML = '<div>At PSA now<b>' + out.length + '</b></div><div>Paid so far<b>' + usd(sum(cards, c => c.cost)) + '</b></div><div>Graded<b>' + back.length + '</b></div><div>' + (sum(pr, profit) < 0 ? 'Lost by grading' : 'Made by grading') + '<b>' + usd(Math.abs(sum(pr, profit))) + '</b></div>';
+  out.forEach(c => { (by[c.sent || 'No date'] = by[c.sent || 'No date'] || []).push(c); });
+  let h = Object.keys(by).map((k, i) => '<h2>Sent ' + esc(k) + ', ' + by[k].length + (by[k].length === 1 ? ' card' : ' cards') + '</h2><form class="row" data-order="' + esc(k) + '"><input type="number" inputmode="decimal" step="0.01" min="0" value="' + sum(by[k], c => c.cost).toFixed(2) + '" aria-label="Total paid for this order"><button>Save total</button></form><small>What you paid for the whole order, shipping included. It is split evenly.</small>' + by[k].map(c => '<div class="psac"><b>' + esc(c.card) + '</b> <small>' + esc(c.set) + ' #' + esc(c.number) + '</small><form class="row" data-grade="' + esc(c.rowId) + '"><select aria-label="Grade"><option value="">Grade...</option>' + [10,9,8.5,8,7.5,7,6,5,4,3,2,1.5,1].map(g => '<option>' + g + '</option>').join('') + '</select><input type="number" inputmode="decimal" step="0.01" min="0" placeholder="Value (auto for 9, 10)" aria-label="Value"><button>Save</button></form></div>').join('')).join('');
+  if (back.length) h += '<h2>Back from PSA</h2>' + back.map(c => { const g = profit(c); return '<div class="it">' + pic(c.image) + '<div><b>' + esc(c.card) + '</b><br><small>' + esc(c.set) + ' #' + esc(c.number) + (c.cost == null ? '' : '<br>Paid ' + usd(c.cost)) + (c.raw == null ? '' : '<br>' + usd(c.raw) + ' ungraded') + '</small></div><div class="v"><b>PSA ' + c.grade + '</b><small>' + (c.worth == null ? 'Value not set' : usd(c.worth)) + (g == null ? '' : '<br>' + (g < 0 ? 'Lost ' : 'Made ') + usd(Math.abs(g))) + '</small></div></div>'; }).join('');
+  $('psalist').innerHTML = h || '<p class="soft">Nothing sent yet. In Cards, tap Select, tick the cards you are sending, and set their status to At PSA.</p>';
+}
+$('psalist').onsubmit = e => {
+  e.preventDefault(); const f = e.target, b = f.querySelector('button'); b.disabled = true;
+  (f.dataset.order != null ? run('orderCost', cards.filter(c => c.status === 'At PSA' && (c.sent || 'No date') === f.dataset.order).map(c => c.rowId), f.querySelector('input').value) : run('gradeCard', f.dataset.grade, f.querySelector('select').value, f.querySelector('input').value))
+    .then(l => { cards = l; drawPsa(); toast('Saved'); timer = setTimeout(() => $('toast').hidden = true, 2500); }).catch(x => { b.disabled = false; toast(x.message, () => {}, 'OK'); });
+};
+
+/* ---- more ---- */
+$('bk').onclick = () => { $('bk').disabled = true; $('bkstate').textContent = 'Backing up...'; run('backupNow').then(r => { $('bkstate').textContent = r ? 'Backed up ' + r.n + ' cards on ' + r.on + '.' : 'Nothing to back up yet.'; if (r) cfg.backup = r; }).catch(x => { $('bkstate').textContent = x.message; }).then(() => { $('bk').disabled = false; }); };
+$('refresh').onclick = () => {
+  $('refresh').disabled = true; $('refreshed').textContent = 'Pulling the latest sales...';
+  run('syncNow').then(r => { $('refreshed').textContent = r.updated || r.problem ? r.updated + ' cards checked. ' + r.up.length + ' prices up, ' + r.down.length + ' down. ' + (r.left ? r.left + ' still to do. ' : '') + r.problem : 'Everything is up to date.'; return boot(); })
+    .catch(e => { $('refreshed').textContent = e.message; }).then(() => { $('refresh').disabled = false; });
+};
+$('week').onclick = () => {
+  $('week').disabled = true;
+  run(cfg.weekly ? 'turnOffWeekly' : 'turnOnWeekly').then(boot).catch(() => { $('refreshed').textContent = 'Google needs your permission first. In Apps Script, choose turnOnWeekly in the function list and press Run.'; }).then(() => { $('week').disabled = false; });
+};
+const keyed = () => { $('keymsg').textContent = 'Key saved. You are ready to scan.'; $('paste').value = ''; return boot(); };
+$('fkey').onsubmit = e => { e.preventDefault(); $('keymsg').textContent = 'Asking for a key...'; run('getFreeKey', $('mail').value.trim()).then(r => r.ok ? keyed() : ($('keymsg').textContent = r.message)).catch(x => { $('keymsg').textContent = x.message; }); };
+$('fsecond').onsubmit = e => { e.preventDefault(); $('keymsg').textContent = 'Checking the key...'; run('saveSecondKey', $('k2').value).then(() => { $('k2').value = ''; $('keymsg').textContent = 'Second source connected.'; return boot(); }).catch(x => { $('keymsg').textContent = x.message; }); };
+$('fpaste').onsubmit = e => { e.preventDefault(); run('saveKey', $('paste').value).then(keyed).catch(x => { $('keymsg').textContent = x.message; }); };
+boot();
+}
+</script></body></html>
+`;
+/* end of card scanner */

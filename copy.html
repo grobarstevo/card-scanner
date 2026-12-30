@@ -1,0 +1,13 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Card Scanner code</title>
+<style>:root{color-scheme:light}body{margin:0;background:#fff;color:#1d2b53;font:17px/1.5 system-ui,sans-serif}main{max-width:620px;margin:auto;padding:28px 20px 60px}h1{font-size:30px;line-height:1.15;margin:0 0 8px}button{font:inherit;font-weight:700;border:0;border-radius:14px;min-height:60px;width:100%;background:#e5383b;color:#fff;cursor:pointer;margin:14px 0 6px}button:focus-visible{outline:3px solid #1d2b53;outline-offset:2px}li{margin:8px 0}#msg{font-weight:700;min-height:1.5em}h2{font-size:21px;margin:26px 0 4px}</style></head><body><main>
+<h1>Card Scanner code</h1><p id="v">Loading the newest version...</p>
+<button id="b" disabled>Copy the code</button><p id="msg" role="status"></p>
+<h2>Already using the app</h2><ol><li>Do this on a computer. Open your card sheet, then <b>Extensions &gt; Apps Script</b>.</li><li>Click in the code, press <b>Ctrl+A</b> (Mac: <b>Cmd+A</b>), then paste over it. Click <b>Save</b>.</li><li><b>Deploy &gt; Manage deployments</b>, click the pencil, choose <b>New version</b>, click <b>Deploy</b>.</li><li>Close the app on your phone and open it again. After this, new versions load by themselves.</li></ol>
+<h2>Setting it up for the first time</h2><p>Follow the setup guide. When it asks for the code file, use the button above instead.</p>
+<p><small>The code runs in your own Google account, on your own sheet. After you install it, it loads newer versions from this page by itself.</small></p>
+<script>
+let code='';const $=i=>document.getElementById(i);
+fetch('scanner.txt',{cache:'no-store'}).then(r=>{if(!r.ok)throw 0;return r.text()}).then(t=>{const m=t.match(/^var VERSION = ([0-9]+);/m);if(!m)throw 0;code=t;$('v').textContent='Version '+m[1]+' is the newest.';$('b').disabled=false}).catch(()=>{$('v').textContent='The code did not load. Reload this page to try again.'});
+$('b').onclick=()=>navigator.clipboard.writeText(code).then(()=>{$('msg').textContent='Copied. Now paste it into Apps Script.'}).catch(()=>{$('msg').textContent='Your browser blocked copying. Try again in Chrome.'});
+</script></main></body></html>
