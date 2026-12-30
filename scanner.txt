@@ -49,7 +49,7 @@ var COND_KEY = {
  * every 10 minutes, and runs the newer version if there is one. The last good
  * copy is saved here, so the app still opens if HOME cannot be reached.
  * To stop updates, set HOME to ''. */
-var VERSION = 15;
+var VERSION = 16;
 var HOME = 'https://grobarstevo.github.io/card-scanner/scanner.txt';
 function version_(code) { var m = String(code).match(/^var VERSION = (\d+);/m); return m ? Number(m[1]) : 0; }
 function whole_(code) {
@@ -124,7 +124,7 @@ function doGet() {
   var page = HtmlService.createHtmlOutput(PAGE)
     .setTitle('Card Scanner')
     .addMetaTag('viewport', 'width=device-width, initial-scale=1');
-  try { page.setFaviconUrl('https://grobarstevo.github.io/card-scanner/dragon-192.png'); } catch (e) { }
+  try { page.setFaviconUrl('https://grobarstevo.github.io/card-scanner/app-icon.png'); } catch (e) { }
   return page;
 }
 
