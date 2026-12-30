@@ -1,0 +1,38 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Card Scanner</title>
+<meta name="robots" content="noindex"><meta name="theme-color" content="#1d2b53">
+<link rel="manifest" href="manifest.webmanifest"><link rel="icon" href="icon-192.png"><link rel="apple-touch-icon" href="icon-192.png">
+<style>
+:root{color-scheme:light}*{box-sizing:border-box}[hidden]{display:none!important}
+body{margin:0;min-height:100dvh;display:grid;place-items:center;background:#ffd23f;color:#1d2b53;font:17px/1.5 system-ui,sans-serif}
+main{width:min(440px,100%);padding:24px}img{width:112px;display:block;border-radius:24px}
+h1{font-size:36px;line-height:1.1;margin:18px 0 8px}p{margin:0 0 16px}
+input,button,a.b{font:inherit;width:100%;min-height:54px;border-radius:14px;border:0;padding:0 16px;margin-top:10px;display:block}
+input{border:2px solid #1d2b53;background:#fff;font-size:16px;color:inherit}
+button,a.b{background:#1d2b53;color:#fff;font-weight:700;cursor:pointer;text-align:center;text-decoration:none;line-height:54px}
+button.p{background:none;color:#1d2b53;text-decoration:underline;font-weight:500}
+:focus-visible{outline:3px solid #e5383b;outline-offset:3px}#err{color:#a3161a;font-weight:700;min-height:1.5em;margin:8px 0 0}
+</style></head><body><main>
+<img src="icon-192.png" alt=""><h1>Card Scanner</h1>
+<form id="set" hidden><p>Paste your scanner link once. It is saved only on this device.</p>
+<input id="url" type="url" inputmode="url" autocomplete="off" aria-label="Scanner link" placeholder="https://script.google.com/macros/s/.../exec" required>
+<button>Save link</button><p id="err" role="alert"></p></form>
+<div id="go" hidden><a class="b" id="open">Open scanner</a><button id="install" hidden>Install app</button><button class="p" id="change">Change the link</button></div>
+</main><script>
+const $=i=>document.getElementById(i),OK=/^https:\/\/script\.google\.com\/(?:a\/(?:macros\/)?[^\/?#]+\/)?macros\/(?:u\/\d+\/)?s\/[\w-]{20,}\/exec$/;
+let store;try{store=localStorage}catch(e){store={getItem:()=>null,setItem(){}}}
+const read=()=>{const u=store.getItem('scanner')||'';return OK.test(u)?u:''};
+function show(edit){const u=read();$('set').hidden=!!u&&!edit;$('go').hidden=!u||!!edit;if(u)$('open').href=u;if(edit)$('url').value=u}
+$('set').onsubmit=e=>{e.preventDefault();const u=$('url').value.trim().split(/[?#]/)[0];if(!OK.test(u)){$('err').textContent='That is not the scanner link. It starts with https://script.google.com and ends in /exec.';return}$('err').textContent='';store.setItem('scanner',u);show()};
+$('change').onclick=()=>show(true);
+let ask;addEventListener('beforeinstallprompt',e=>{e.preventDefault();ask=e;$('install').hidden=false});
+$('install').onclick=async()=>{if(!ask)return;ask.prompt();await ask.userChoice;ask=null;$('install').hidden=true};
+addEventListener('appinstalled',()=>$('install').hidden=true);
+show();
+// Opened from the installed icon: go straight to the scanner, once per launch, so Back still works
+let seen=false;try{seen=sessionStorage.getItem('went');sessionStorage.setItem('went','1')}catch(e){seen=true}
+if(new URLSearchParams(location.search).has('app')&&!seen&&read())addEventListener('load',()=>setTimeout(()=>{location.href=read()},60));
+if('serviceWorker'in navigator)navigator.serviceWorker.register('sw.js');
+</script></body></html>
