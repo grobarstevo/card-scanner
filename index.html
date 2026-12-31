@@ -25,14 +25,18 @@ const $=i=>document.getElementById(i),OK=/^https:\/\/script\.google\.com\/(?:a\/
 let store;try{store=localStorage}catch(e){store={getItem:()=>null,setItem(){}}}
 const read=()=>{const u=store.getItem('scanner')||'';return OK.test(u)?u:''};
 function show(edit){const u=read();$('set').hidden=!!u&&!edit;$('go').hidden=!u||!!edit;if(u)$('open').href=u;if(edit)$('url').value=u}
-$('set').onsubmit=e=>{e.preventDefault();const u=$('url').value.trim().split(/[?#]/)[0];if(!OK.test(u)){$('err').textContent='That is not the scanner link. It starts with https://script.google.com and ends in /exec.';return}$('err').textContent='';store.setItem('scanner',u);show()};
+$('set').onsubmit=e=>{e.preventDefault();const u=$('url').value.trim().split(/[?#]/)[0];if(!OK.test(u)){$('err').textContent='That is not the scanner link. It starts with https://script.google.com and ends in /exec.';return}$('err').textContent='';store.setItem('scanner',u);if(navigator.storage&&navigator.storage.persist)navigator.storage.persist().catch(()=>{});show()};
 $('change').onclick=()=>show(true);
 let ask;addEventListener('beforeinstallprompt',e=>{e.preventDefault();ask=e;$('install').hidden=false;$('how').textContent=''});
 $('install').onclick=async()=>{if(!ask)return;ask.prompt();await ask.userChoice;ask=null;$('install').hidden=true};
 addEventListener('appinstalled',()=>{$('install').hidden=true;$('how').textContent='Installed. Open Card Scanner from your phone or computer like any other app.'});
 const inst=matchMedia('(display-mode: standalone)').matches||navigator.standalone,ios=/iPhone|iPad/.test(navigator.userAgent),andr=/Android/.test(navigator.userAgent);
 setTimeout(()=>{if(inst||ask||$('how').textContent)return;$('how').textContent=ios?'To install on iPhone: open this page in Safari, tap Share, then Add to Home Screen.':andr?'No Install button? Open this page in the Chrome app itself, tap the three dots, then Add to Home screen, then Install.':'No Install button? Open this page in Chrome or Edge and click the install icon at the right end of the address bar.'},4000);
-show();
+// A personal link (#s=...) fills in the scanner link. It never replaces a different saved one without asking.
+let differs='';const own=location.hash.match(/^#s=([\w-]{20,})$/);
+if(own){const u='https://script.google.com/macros/s/'+own[1]+'/exec';if(!read())store.setItem('scanner',u);else if(read()!==u)differs=u;history.replaceState(null,'',location.pathname+location.search)}
+if(differs){show(true);$('url').value=differs;$('err').textContent='This is a different scanner link from the one saved here. Tap Save link to switch to it.'}else show();
+if(read()&&navigator.storage&&navigator.storage.persist)navigator.storage.persist().catch(()=>{});
 // Opened from the installed icon: go straight to the scanner, once per launch, so Back still works
 let seen=false;try{seen=sessionStorage.getItem('went');sessionStorage.setItem('went','1')}catch(e){seen=true}
 if(new URLSearchParams(location.search).has('app')&&!seen&&read())addEventListener('load',()=>setTimeout(()=>{location.href=read()},60));
